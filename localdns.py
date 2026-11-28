@@ -334,6 +334,10 @@ class Server:
         self.cfg = cfg
         self.cache = {}
         self.lock = threading.Lock()
+        self.stats_lock = threading.Lock()
+        self.started_at = time.time()
+        self.query_count = 0
+        self.cache_hits = 0
         self.query_log = deque(maxlen=500)
 
     def reload(self):
@@ -342,6 +346,8 @@ class Server:
             self.cache.clear()
 
     def log(self, client, qname, qtype, matched, decision):
+        with self.stats_lock:
+            self.query_count += 1
         self.query_log.appendleft({
             "time": time.strftime("%H:%M:%S"), "client": client, "name": qname,
             "type": QTYPE_NAMES.get(qtype, str(qtype)), "list": matched, "decision": decision,
@@ -390,6 +396,8 @@ class Server:
                 if hit:
                     if hit[0] > time.time():
                         resp = bytearray(hit[1]); resp[0:2] = packet[0:2]
+                        with self.stats_lock:
+                            self.cache_hits += 1
                         self.log(client_ip, qname, qtype, matched, route + " (cache)")
                         return bytes(resp)
                     stale = hit[1]
@@ -497,11 +505,117 @@ def auto_update_loop(server):
             pass
 
 # ---------- Panel ----------
-CSS = "body{font-family:sans-serif;margin:20px;background:#f5f6fa;color:#222}a{color:#2563eb;text-decoration:none}table{border-collapse:collapse;background:#fff}td,th{border:1px solid #ddd;padding:6px 10px;font-size:14px}textarea{width:90%;height:300px}nav a{margin-right:14px}.card{background:#fff;padding:16px;border-radius:8px;margin:12px 0}button{padding:5px 12px;cursor:pointer}"
+CSS = """
+*{box-sizing:border-box}
+:root{--bg:#04070f;--panel:rgba(10,18,36,.72);--panel2:rgba(13,25,48,.62);--line:rgba(56,189,248,.22);--line2:rgba(56,189,248,.45);--txt:#dbeafe;--mut:#7d93b8;--cy:#22d3ee;--bl:#38bdf8;--gr:#34d399;--rd:#fb7185;--am:#fbbf24}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--txt);background:radial-gradient(900px 500px at 85% -10%,rgba(14,165,233,.20),transparent 60%),radial-gradient(700px 420px at -10% 110%,rgba(34,211,238,.13),transparent 60%),linear-gradient(160deg,#04070f,#060d1d 55%,#04070f);min-height:100vh}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;background-image:linear-gradient(rgba(56,189,248,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(56,189,248,.045) 1px,transparent 1px);background-size:44px 44px;mask-image:radial-gradient(ellipse at 50% 0%,#000 30%,transparent 85%)}
+a{color:var(--cy);text-decoration:none}
+.mono,.num,td.num,textarea,input{font-family:Consolas,"SF Mono",Menlo,monospace}
+.layout{display:flex;min-height:100vh;position:relative}
+.side{width:264px;flex:0 0 264px;padding:22px 16px;border-right:1px solid var(--line);background:linear-gradient(180deg,rgba(6,12,26,.92),rgba(4,8,18,.85));backdrop-filter:blur(14px);position:sticky;top:0;height:100vh;overflow:auto}
+.logo{display:flex;align-items:center;gap:12px;padding:4px 6px 18px;border-bottom:1px solid var(--line)}
+.logo .orb{width:38px;height:38px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#a5f3fc,#0891b2 55%,#164e63);box-shadow:0 0 18px rgba(34,211,238,.75),0 0 44px rgba(34,211,238,.3);animation:pulse 2.6s ease-in-out infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 14px rgba(34,211,238,.55),0 0 34px rgba(34,211,238,.22)}50%{box-shadow:0 0 24px rgba(34,211,238,.95),0 0 58px rgba(34,211,238,.4)}}
+.logo b{font-size:19px;letter-spacing:2px;color:#e0f2fe;text-shadow:0 0 12px rgba(56,189,248,.8)}
+.logo small{display:block;color:var(--mut);letter-spacing:3px;font-size:10px;margin-top:2px}
+.side h3{font-size:11px;letter-spacing:3px;color:var(--mut);margin:20px 8px 8px;font-weight:600}
+.side a.item{display:flex;justify-content:space-between;align-items:center;padding:9px 12px;margin:2px 0;border-radius:10px;color:#b8cdea;border:1px solid transparent;transition:all .18s;font-size:14px}
+.side a.item:hover{background:rgba(14,165,233,.12);border-color:var(--line);color:#e0f2fe;transform:translateX(3px);box-shadow:0 0 16px rgba(14,165,233,.18)}
+.side a.item.on{background:linear-gradient(90deg,rgba(14,165,233,.28),rgba(34,211,238,.08));border-color:var(--line2);color:#fff;box-shadow:0 0 18px rgba(34,211,238,.28),inset 3px 0 0 var(--cy)}
+.badge{font-family:Consolas,monospace;font-size:12px;color:var(--cy);background:rgba(34,211,238,.1);border:1px solid rgba(34,211,238,.35);padding:1px 8px;border-radius:20px;min-width:30px;text-align:center}
+.main{flex:1;padding:26px 30px 60px;max-width:1180px;margin:0 auto;width:100%}
+.topbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:20px}
+h1{font-size:24px;margin:0;letter-spacing:2px;color:#f0f9ff;text-shadow:0 0 16px rgba(56,189,248,.55)}
+h1 .sub{display:block;font-size:11px;color:var(--mut);letter-spacing:4px;margin-top:4px;text-shadow:none}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{font-size:12px;color:var(--mut);background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:6px 12px;backdrop-filter:blur(8px)}
+.chip b{color:var(--cy);font-family:Consolas,monospace;font-size:13px;text-shadow:0 0 8px rgba(34,211,238,.7)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--gr);box-shadow:0 0 10px var(--gr);margin-right:6px;animation:pulse 2s infinite}
+.card{background:linear-gradient(160deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:20px;margin:16px 0;backdrop-filter:blur(12px);box-shadow:0 8px 32px rgba(0,0,0,.45),inset 0 1px 0 rgba(165,243,252,.08);transition:border-color .2s,box-shadow .2s}
+.card:hover{border-color:var(--line2);box-shadow:0 8px 36px rgba(0,0,0,.5),0 0 22px rgba(14,165,233,.14)}
+.card h2{margin:0 0 14px;font-size:15px;letter-spacing:2px;color:#bae6fd}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{background:rgba(8,20,40,.55);border:1px solid var(--line);border-radius:12px;padding:14px;transition:all .18s}
+.stat:hover{transform:translateY(-2px);border-color:var(--line2);box-shadow:0 0 18px rgba(34,211,238,.2)}
+.stat .v{font-family:Consolas,monospace;font-size:24px;color:var(--cy);text-shadow:0 0 12px rgba(34,211,238,.65)}
+.stat .k{font-size:12px;color:var(--mut);letter-spacing:2px;margin-top:4px}
+.feat{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+.sw{display:flex;justify-content:space-between;align-items:center;background:rgba(8,20,40,.5);border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:pointer;transition:all .18s;font-size:14px}
+.sw:hover{border-color:var(--line2)}
+.sw input{display:none}
+.sw .tk{width:42px;height:22px;border-radius:20px;background:#1e293b;border:1px solid var(--line);position:relative;transition:all .2s;flex:0 0 auto}
+.sw .tk::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#64748b;transition:all .2s}
+.sw input:checked+.tk{background:rgba(8,145,178,.55);border-color:var(--cy);box-shadow:0 0 12px rgba(34,211,238,.5)}
+.sw input:checked+.tk::after{left:22px;background:#a5f3fc;box-shadow:0 0 8px rgba(165,243,252,.9)}
+button,.btn{background:linear-gradient(180deg,rgba(14,165,233,.35),rgba(8,145,178,.25));color:#e0f2fe;border:1px solid var(--line2);border-radius:10px;padding:8px 18px;cursor:pointer;font-size:14px;letter-spacing:1px;transition:all .18s}
+button:hover,.btn:hover{box-shadow:0 0 16px rgba(34,211,238,.45);transform:translateY(-1px);border-color:var(--cy)}
+button.ghost{background:transparent;border-color:var(--line);color:#b8cdea;padding:5px 12px;font-size:13px}
+button.danger{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.5);color:#fecdd3;padding:5px 12px;font-size:13px}
+input[type=text],input:not([type]){background:rgba(4,10,22,.7);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:7px 10px}
+input:focus,textarea:focus{outline:none;border-color:var(--cy);box-shadow:0 0 12px rgba(34,211,238,.35)}
+textarea{width:100%;height:340px;background:rgba(3,8,18,.85);color:#a5f3fc;border:1px solid var(--line);border-radius:12px;padding:14px;font-size:13px;line-height:1.6;resize:vertical}
+.hint{color:var(--mut);font-size:13px;line-height:1.7}
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:12px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th{background:rgba(14,165,233,.14);color:#7dd3fc;letter-spacing:1px;text-align:left;padding:10px 12px;border-bottom:1px solid var(--line2);white-space:nowrap}
+td{padding:8px 12px;border-bottom:1px solid rgba(56,189,248,.1);color:#c7d8f2;vertical-align:middle}
+tr:hover td{background:rgba(14,165,233,.07)}
+.pill{font-size:11px;padding:2px 9px;border-radius:20px;border:1px solid;white-space:nowrap}
+.pill.on{color:var(--gr);border-color:rgba(52,211,153,.5);background:rgba(52,211,153,.1)}
+.pill.off{color:var(--mut);border-color:rgba(125,147,184,.4)}
+.pill.bad{color:var(--rd);border-color:rgba(251,113,133,.5);background:rgba(251,113,133,.08)}
+.pill.warn{color:var(--am);border-color:rgba(251,191,36,.5);background:rgba(251,191,36,.08)}
+.pill.cy{color:var(--cy);border-color:rgba(34,211,238,.5);background:rgba(34,211,238,.08)}
+.listgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.listcard{display:block;background:rgba(8,20,40,.55);border:1px solid var(--line);border-radius:14px;padding:16px;transition:all .18s}
+.listcard:hover{transform:translateY(-3px);border-color:var(--cy);box-shadow:0 0 20px rgba(34,211,238,.25)}
+.listcard .t{color:#e0f2fe;font-size:15px;letter-spacing:1px}
+.listcard .n{font-family:Consolas,monospace;color:var(--cy);font-size:22px;margin-top:6px;text-shadow:0 0 10px rgba(34,211,238,.6)}
+.listcard .s{color:var(--mut);font-size:12px;margin-top:2px}
+.url{word-break:break-all;font-family:Consolas,monospace;font-size:12px;color:#93c5fd}
+.acts form{display:inline}
+.acts button{margin:1px 2px}
+.foot{color:#47597a;font-size:12px;text-align:center;margin-top:28px;letter-spacing:2px}
+@media(max-width:820px){.layout{flex-direction:column}.side{width:100%;flex:none;height:auto;position:static;border-right:none;border-bottom:1px solid var(--line)}.side nav{display:flex;flex-wrap:wrap;gap:4px}.side h3{width:100%}.side a.item{flex:1 1 auto}.main{padding:18px 14px 40px}textarea{height:260px}}
+"""
 
-def page(title, body):
-    nav = '<nav><a href="/">首页</a><a href="/lists">名单管理</a><a href="/subscriptions">广告拦截</a><a href="/logs">查询日志</a></nav>'
-    return f"<!DOCTYPE html><html><head><meta charset=utf-8><title>{html.escape(title)}</title><style>{CSS}</style></head><body>{nav}<h2>{html.escape(title)}</h2>{body}</body></html>".encode("utf-8")
+def _fmt_uptime(sec):
+    sec = int(sec)
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m, s = divmod(sec, 60)
+    return (f"{d}天 " if d else "") + f"{h:02d}:{m:02d}:{s:02d}"
+
+def page(title, body, active="", srv=None):
+    cfg = srv.cfg if srv is not None else None
+    side_lists = ""
+    if cfg is not None:
+        side_lists = "".join(
+            f'<a class="item{" on" if active == k else ""}" href="/lists/{k}"><span>{label}</span><span class=badge>{len(cfg.lists[k])}</span></a>'
+            for k, label in LIST_DEFS)
+    chips = ""
+    if srv is not None:
+        with srv.stats_lock:
+            qc, ch = srv.query_count, srv.cache_hits
+        chips = (f'<div class=chips><span class=chip><span class=dot></span>运行中</span>'
+                 f'<span class=chip>运行 <b>{_fmt_uptime(time.time() - srv.started_at)}</b></span>'
+                 f'<span class=chip>查询 <b>{qc}</b></span>'
+                 f'<span class=chip>缓存命中 <b>{ch}</b></span>'
+                 f'<span class=chip>日志 <b>{len(srv.query_log)}</b></span></div>')
+    nav = (f'<aside class=side><div class=logo><div class=orb></div><div><b>LocalDNS</b><small>CONTROL PANEL</small></div></div>'
+           f'<nav><h3>控制台</h3>'
+           f'<a class="item{" on" if active == "home" else ""}" href="/"><span>状态总览</span></a>'
+           f'<a class="item{" on" if active == "lists" else ""}" href="/lists"><span>名单管理</span></a>'
+           f'<a class="item{" on" if active == "subs" else ""}" href="/subscriptions"><span>广告拦截订阅</span></a>'
+           f'<a class=item href="/#features"><span>功能开关</span></a>'
+           f'<a class="item{" on" if active == "logs" else ""}" href="/logs"><span>查询日志</span></a>'
+           f'<h3>名单</h3>{side_lists}</nav></aside>')
+    head = f'<div class=topbar><h1>{html.escape(title)}<span class=sub>LOCALDNS · DNS CONTROL</span></h1>{chips}</div>'
+    return (f'<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">'
+            f'<title>{html.escape(title)} · LocalDNS</title><style>{CSS}</style></head><body>'
+            f'<div class=layout>{nav}<main class=main>{head}{body}<div class=foot>LOCALDNS CLONE · LAN ONLY</div></main></div></body></html>').encode("utf-8")
 
 class PanelHandler(BaseHTTPRequestHandler):
     server_ref = None
@@ -522,45 +636,64 @@ class PanelHandler(BaseHTTPRequestHandler):
         cfg = srv.cfg
         path = urlparse(self.path).path
         if path == "/":
+            with srv.stats_lock:
+                qc, ch = srv.query_count, srv.cache_hits
+            sub_rules = sum(len(s.get("rules", [])) for s in cfg.raw.get("subscriptions", []) if s.get("enabled", True))
+            stats = "".join([
+                f'<div class=stat><div class=v>{_fmt_uptime(time.time() - srv.started_at)}</div><div class=k>运行时间</div></div>',
+                f'<div class=stat><div class=v>{qc}</div><div class=k>查询总数</div></div>',
+                f'<div class=stat><div class=v>{ch}</div><div class=k>缓存命中</div></div>',
+                f'<div class=stat><div class=v>{sum(len(cfg.lists[k]) for k, _ in LIST_DEFS)}</div><div class=k>名单条目</div></div>',
+                f'<div class=stat><div class=v>{sub_rules}</div><div class=k>订阅规则</div></div>',
+                f'<div class=stat><div class=v>{len(cfg.lists["client_ips"])}</div><div class=k>名单客户端</div></div>',
+            ])
             rows = "".join(
-                f'<label><input type=checkbox name="{k}" {"checked" if cfg.features[k] else ""}> {label}</label><br>'
+                f'<label class=sw><span>{label}</span><input type=checkbox name="{k}" {"checked" if cfg.features[k] else ""}><span class=tk></span></label>'
                 for k, label in FEATURE_DEFS)
-            counts = "".join(f"<tr><td>{label}</td><td>{len(cfg.lists[k])}</td></tr>" for k, label in LIST_DEFS)
-            body = (f'<div class=card><form method=post action=/features>{rows}<br><button>保存开关</button></form></div>'
-                    f'<div class=card><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div>')
-            return self.send_html(page("LocalDNS", body))
+            counts = "".join(f'<tr><td><a href="/lists/{k}">{label}</a></td><td class=num>{len(cfg.lists[k])}</td></tr>' for k, label in LIST_DEFS)
+            body = (f'<div class=grid>{stats}</div>'
+                    f'<div class=card id=features><h2>功能开关</h2><form method=post action=/features><div class=feat>{rows}</div><p><button>保存开关</button></p></form></div>'
+                    f'<div class=card><h2>名单概览</h2><div class=tw><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div></div>')
+            return self.send_html(page("状态总览", body, "home", srv))
         if path == "/lists":
-            rows = "".join(f'<tr><td><a href="/lists/{k}">{label}</a></td><td>{len(cfg.lists[k])}</td></tr>' for k, label in LIST_DEFS)
-            return self.send_html(page("名单管理", f"<table><tr><th>名单</th><th>条数</th></tr>{rows}</table>"))
+            cards = "".join(
+                f'<a class=listcard href="/lists/{k}"><div class=t>{label}</div><div class=n>{len(cfg.lists[k])}</div><div class=s>条规则 · 点击编辑</div></a>'
+                for k, label in LIST_DEFS)
+            return self.send_html(page("名单管理", f'<div class=listgrid>{cards}</div>', "lists", srv))
         if path.startswith("/lists/"):
             key = path.split("/")[2]
             label = dict(LIST_DEFS).get(key)
             if not label:
-                return self.send_html(page("404", "无此名单"), 404)
+                return self.send_html(page("404", '<div class=card>无此名单</div>', "", srv), 404)
             text = html.escape("\n".join(cfg.lists[key]))
-            body = (f'<form method=post action="/lists/{key}"><textarea name=rules>{text}</textarea>'
-                    f'<p>一行一条：域名 / full: / keyword: / regexp:；客户端名单填 IP；重定向填「域名 IP」。保存立即生效。</p>'
-                    f'<button>保存</button></form>')
-            return self.send_html(page(label, body))
+            body = (f'<div class=card><form method=post action="/lists/{key}"><textarea name=rules>{text}</textarea>'
+                    f'<p class=hint>一行一条：域名 / full: / keyword: / regexp:；客户端名单填 IP；重定向填「域名 IP」。保存立即生效，无需重启。当前 <span class=num>{len(cfg.lists[key])}</span> 条。</p>'
+                    f'<button>保存</button> <a class="btn ghost" href="/lists">返回名单管理</a></form></div>')
+            return self.send_html(page(label, body, key, srv))
         if path == "/subscriptions":
             rows = ""
             for i, sub in enumerate(cfg.raw.get("subscriptions", [])):
-                rows += (f"<tr><td>{'开' if sub.get('enabled', True) else '关'}</td><td>{html.escape(sub.get('name',''))}</td>"
-                         f"<td>{html.escape(sub.get('url',''))}</td><td>{len(sub.get('rules', []))}</td>"
-                         f"<td>{'是' if sub.get('auto_update') else '否'}</td><td>{html.escape(sub.get('last_update',''))}</td>"
-                         f'<td><form method=post action=/subscriptions style="display:inline"><input type=hidden name=idx value={i}>'
-                         f'<button name=act value=update>更新</button><button name=act value=toggle>启停</button>'
-                         f'<button name=act value=delete>删除</button></form></td></tr>')
-            add = ('<div class=card><form method=post action=/subscriptions>'
+                en = sub.get("enabled", True)
+                rows += (f"<tr><td><span class=\"pill {'on' if en else 'off'}\">{'启用' if en else '停用'}</span></td>"
+                         f"<td>{html.escape(sub.get('name',''))}</td>"
+                         f"<td class=url>{html.escape(sub.get('url',''))}</td><td class=num>{len(sub.get('rules', []))}</td>"
+                         f"<td>{'是' if sub.get('auto_update') else '否'}</td><td class=num>{html.escape(sub.get('last_update',''))}</td>"
+                         f'<td class=acts><form method=post action=/subscriptions><input type=hidden name=idx value={i}>'
+                         f'<button class=ghost name=act value=update>更新</button><button class=ghost name=act value=toggle>启停</button>'
+                         f'<button class=danger name=act value=delete>删除</button></form></td></tr>')
+            add = ('<div class=card><h2>添加订阅</h2><form method=post action=/subscriptions>'
                    '名称 <input name=name> 地址 <input name=url size=60> '
                    '<label><input type=checkbox name=auto_update> 自动更新</label> '
                    '<button name=act value=add>添加订阅</button></form></div>')
-            body = add + f"<table><tr><th>启用</th><th>名称</th><th>订阅地址</th><th>规则数</th><th>自动更新</th><th>上次更新</th><th>操作</th></tr>{rows}</table>"
-            return self.send_html(page("广告拦截规则", body))
+            body = add + f'<div class=card><h2>订阅列表</h2><div class=tw><table><tr><th>启用</th><th>名称</th><th>订阅地址</th><th>规则数</th><th>自动更新</th><th>上次更新</th><th>操作</th></tr>{rows}</table></div></div>'
+            return self.send_html(page("广告拦截规则", body, "subs", srv))
         if path == "/logs":
-            rows = "".join(f"<tr><td>{e['time']}</td><td>{html.escape(e['client'])}</td><td>{html.escape(e['name'])}</td><td>{e['type']}</td><td>{html.escape(e['list'])}</td><td>{html.escape(e['decision'])}</td></tr>" for e in list(srv.query_log))
-            return self.send_html(page("查询日志", f"<table><tr><th>时间</th><th>客户端</th><th>域名</th><th>类型</th><th>命中名单</th><th>决定</th></tr>{rows}</table>"))
-        return self.send_html(page("404", "页面不存在"), 404)
+            def pill(d):
+                cls = "bad" if d in ("blocked", "SERVFAIL") else ("warn" if d.startswith("empty") else ("cy" if "cache" in d else "on"))
+                return f'<span class="pill {cls}">{html.escape(d)}</span>'
+            rows = "".join(f"<tr><td class=num>{e['time']}</td><td class=num>{html.escape(e['client'])}</td><td>{html.escape(e['name'])}</td><td>{e['type']}</td><td>{html.escape(e['list'])}</td><td>{pill(e['decision'])}</td></tr>" for e in list(srv.query_log))
+            return self.send_html(page("查询日志", f'<div class=card><div class=tw><table><tr><th>时间</th><th>客户端</th><th>域名</th><th>类型</th><th>命中名单</th><th>决定</th></tr>{rows}</table></div></div>', "logs", srv))
+        return self.send_html(page("404", '<div class=card>页面不存在</div>', "", srv), 404)
 
     def do_POST(self):
         srv = self.server_ref
@@ -608,7 +741,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                             print(f"[warn] sub update: {e}", file=sys.stderr)
             srv.reload()
             return self.redirect("/subscriptions")
-        return self.send_html(page("404", "页面不存在"), 404)
+        return self.send_html(page("404", '<div class=card>页面不存在</div>', "", srv), 404)
 
 def serve_panel(server):
     PanelHandler.server_ref = server
