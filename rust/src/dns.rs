@@ -186,6 +186,94 @@ pub fn min_ttl(resp: &[u8]) -> Option<u32> {
     ttl_min
 }
 
+/// Build an EDNS Client Subnet option (RFC 7871) for a subnet string like
+/// "2409:8a30::/32" or "203.0.113.0/24". Returns None for empty/invalid input.
+pub fn ecs_option(subnet: &str) -> Option<Vec<u8>> {
+    let subnet = subnet.trim();
+    if subnet.is_empty() {
+        return None;
+    }
+    let (ip_s, prefix) = match subnet.split_once('/') {
+        Some((a, p)) => (a, p.parse::<u32>().ok()?),
+        None => (subnet, u32::MAX),
+    };
+    let ip: IpAddr = ip_s.parse().ok()?;
+    let (family, max_prefix, bytes): (u16, u32, Vec<u8>) = match ip {
+        IpAddr::V4(v4) => (1, 32, v4.octets().to_vec()),
+        IpAddr::V6(v6) => (2, 128, v6.octets().to_vec()),
+    };
+    let prefix = if prefix == u32::MAX { max_prefix } else { prefix.min(max_prefix) };
+    let nbytes = ((prefix + 7) / 8) as usize;
+    let mut addr = bytes[..nbytes].to_vec();
+    if prefix % 8 != 0 && nbytes > 0 {
+        let keep = (prefix % 8) as u8;
+        addr[nbytes - 1] &= 0xFFu8 << (8 - keep);
+    }
+    let mut opt = Vec::with_capacity(4 + 4 + addr.len());
+    opt.extend_from_slice(&8u16.to_be_bytes()); // ECS option code
+    opt.extend_from_slice(&((4 + addr.len()) as u16).to_be_bytes());
+    opt.extend_from_slice(&family.to_be_bytes());
+    opt.push(prefix as u8);
+    opt.push(0); // scope prefix
+    opt.extend_from_slice(&addr);
+    Some(opt)
+}
+
+/// Append an ECS option to a DNS query: merges into an existing OPT record
+/// when present, otherwise adds one and bumps ARCOUNT.
+pub fn append_ecs(packet: &[u8], subnet: &str) -> Vec<u8> {
+    let Some(opt) = ecs_option(subnet) else { return packet.to_vec() };
+    let Some((_, _, _, qend)) = parse_question(packet) else { return packet.to_vec() };
+    let qd = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let an = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let ns = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+    let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    let _ = qd;
+    // Walk records to find an existing OPT (type 41) in the additional section.
+    let mut pos = qend;
+    let total = an + ns + ar;
+    for i in 0..total {
+        let Some(name_end) = skip_name(packet, pos) else { break };
+        if name_end + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[name_end], packet[name_end + 1]]);
+        let rdlen = u16::from_be_bytes([packet[name_end + 8], packet[name_end + 9]]) as usize;
+        let rdata_start = name_end + 10;
+        if i >= an + ns && rtype == 41 {
+            // Append the option to this OPT record's RDATA.
+            let mut out = packet[..name_end + 8].to_vec();
+            out.extend_from_slice(&((rdlen + opt.len()) as u16).to_be_bytes());
+            out.extend_from_slice(&packet[rdata_start..rdata_start + rdlen]);
+            out.extend_from_slice(&opt);
+            out.extend_from_slice(&packet[rdata_start + rdlen..]);
+            return out;
+        }
+        pos = rdata_start + rdlen;
+    }
+    // No OPT: append one.
+    let mut out = packet.to_vec();
+    out.extend_from_slice(&[0]); // root name
+    out.extend_from_slice(&41u16.to_be_bytes());
+    out.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size
+    out.extend_from_slice(&0u32.to_be_bytes()); // extended rcode/version/flags
+    out.extend_from_slice(&(opt.len() as u16).to_be_bytes());
+    out.extend_from_slice(&opt);
+    let new_ar = (ar as u16).saturating_add(1);
+    out[10..12].copy_from_slice(&new_ar.to_be_bytes());
+    out
+}
+
+/// Cache TTL after applying the configured minimum-TTL floor and caps.
+pub fn effective_cache_ttl(raw_ttl: u32, min_ttl: u32, max_ttl: u32) -> u32 {
+    raw_ttl.max(min_ttl.min(300)).min(max_ttl.max(1))
+}
+
+/// Negative-cache TTL with the same floor, capped at 3600s.
+pub fn effective_negative_ttl(raw_ttl: u32, min_ttl: u32) -> u32 {
+    raw_ttl.max(min_ttl.min(300)).clamp(1, 3600)
+}
+
 pub fn ancount(resp: &[u8]) -> u16 {
     if resp.len() < 8 {
         return 0;

@@ -4,7 +4,7 @@ pub fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// HH:MM:SS in UTC+8 (matches the Python version's local-time log on Ji's LAN).
+/// HH:MM:SS in UTC+8.
 pub fn hms_now() -> String {
     let t = (now_secs() as i64 + 8 * 3600).rem_euclid(86400);
     format!("{:02}:{:02}:{:02}", t / 3600, (t % 3600) / 60, t % 60)

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 pub type UpstreamFn = Arc<dyn Fn(&[u8], &str, f64) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -23,22 +23,55 @@ pub fn udp_forward(packet: &[u8], server: &str, timeout: f64) -> Result<Vec<u8>,
     Ok(buf)
 }
 
-pub fn doh_query(packet: &[u8], url: &str, socks5: &str, timeout: f64) -> Result<Vec<u8>, String> {
-    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs_f64(timeout));
+/// Shared DoH agents, one per SOCKS5 setting. Each Agent owns a connection
+/// pool, so TLS connections are reused across queries instead of paying a
+/// fresh handshake per query. ureq speaks HTTP/1.1 with keep-alive (it has
+/// no HTTP/2 support); pooled connections stay open until the server closes
+/// them or the pool evicts them, i.e. well beyond a 60s idle window.
+fn doh_agent(socks5: &str) -> Result<ureq::Agent, String> {
+    static AGENTS: OnceLock<Mutex<HashMap<String, ureq::Agent>>> = OnceLock::new();
+    let agents = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = agents.lock().unwrap();
+    if let Some(agent) = map.get(socks5) {
+        return Ok(agent.clone());
+    }
+    let mut builder = ureq::AgentBuilder::new()
+        .max_idle_connections(100)
+        .max_idle_connections_per_host(8);
     if !socks5.is_empty() {
         let proxy = ureq::Proxy::new(format!("socks5://{socks5}")).map_err(|e| e.to_string())?;
         builder = builder.proxy(proxy);
     }
     let agent = builder.build();
+    map.insert(socks5.to_string(), agent.clone());
+    Ok(agent)
+}
+
+pub fn doh_query(packet: &[u8], url: &str, socks5: &str, timeout: f64) -> Result<Vec<u8>, String> {
+    let agent = doh_agent(socks5)?;
     let resp = agent
         .post(url)
+        .timeout(Duration::from_secs_f64(timeout))
         .set("Content-Type", "application/dns-message")
         .set("Accept", "application/dns-message")
         .send_bytes(packet)
         .map_err(|e| e.to_string())?;
+    // Read the body fully so the connection returns to the pool for reuse.
     let mut body = Vec::new();
     resp.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
     Ok(body)
+}
+
+/// Stable partition: Google DoH endpoints first, others keep their order.
+pub fn order_google_first(urls: &[String]) -> Vec<String> {
+    let is_google = |u: &str| {
+        let host = u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("");
+        let host = host.split('@').last().unwrap_or(host).split(':').next().unwrap_or("");
+        host.eq_ignore_ascii_case("dns.google")
+    };
+    let mut out: Vec<String> = urls.iter().filter(|u| is_google(u)).cloned().collect();
+    out.extend(urls.iter().filter(|u| !is_google(u)).cloned());
+    out
 }
 
 pub fn fetch_text(url: &str) -> Result<String, String> {
@@ -68,7 +101,8 @@ pub struct Server {
     pub query_log: Mutex<VecDeque<LogEntry>>,
     pub sessions: Mutex<HashSet<String>>,
     health: Mutex<HashMap<(String, String), (u32, f64)>>,
-    /// Injectable upstream functions (tests substitute stubs, like the Python suite).
+    refreshing: Mutex<HashSet<CacheKey>>,
+    /// Injectable upstream functions (tests substitute stubs).
     pub udp_fn: RwLock<UpstreamFn>,
     pub doh_fn: RwLock<Arc<dyn Fn(&[u8], &str, &str, f64) -> Result<Vec<u8>, String> + Send + Sync>>,
 }
@@ -84,6 +118,7 @@ impl Server {
             query_log: Mutex::new(VecDeque::with_capacity(500)),
             sessions: Mutex::new(HashSet::new()),
             health: Mutex::new(HashMap::new()),
+            refreshing: Mutex::new(HashSet::new()),
             udp_fn: RwLock::new(Arc::new(udp_forward)),
             doh_fn: RwLock::new(Arc::new(doh_query)),
         });
@@ -93,7 +128,10 @@ impl Server {
 
     // ----- cache persistence -----
     fn load_cache(&self) {
-        let path = self.cfg.read().unwrap().cache_file.clone();
+        let (path, stale_ttl) = {
+            let cfg = self.cfg.read().unwrap();
+            (cfg.cache_file.clone(), cfg.stale_ttl as f64)
+        };
         if path.is_empty() || !std::path::Path::new(&path).exists() {
             return;
         }
@@ -103,7 +141,8 @@ impl Server {
         let mut cache = self.cache.lock().unwrap();
         for e in entries {
             let expiry = e["expiry"].as_f64().unwrap_or(0.0);
-            if expiry > now {
+            // Keep recently-expired entries so optimistic/serve-stale can use them.
+            if expiry + stale_ttl > now {
                 if let Some(resp) = e["resp"].as_str().and_then(b64_decode) {
                     let key = (
                         e["route"].as_str().unwrap_or("").to_string(),
@@ -118,7 +157,10 @@ impl Server {
     }
 
     pub fn save_cache(&self) {
-        let path = self.cfg.read().unwrap().cache_file.clone();
+        let (path, stale_ttl) = {
+            let cfg = self.cfg.read().unwrap();
+            (cfg.cache_file.clone(), cfg.stale_ttl as f64)
+        };
         if path.is_empty() {
             return;
         }
@@ -128,7 +170,7 @@ impl Server {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, v)| v.0 > now)
+            .filter(|(_, v)| v.0 + stale_ttl > now)
             .map(|(k, v)| json!({"route": k.0, "name": k.1, "qtype": k.2, "listed": k.3, "expiry": v.0, "resp": b64_encode(&v.1)}))
             .collect();
         let tmp = format!("{path}.tmp");
@@ -146,69 +188,146 @@ impl Server {
         }
     }
 
-    // ----- upstream failover with health tracking -----
-    fn try_upstreams<F>(&self, kind: &str, candidates: &[String], f: F) -> Result<Vec<u8>, String>
-    where
-        F: Fn(&str) -> Result<Vec<u8>, String>,
-    {
+    // ----- upstream selection with health tracking -----
+    fn record_health(&self, kind: &str, candidate: &str, ok: bool) {
+        let mut health = self.health.lock().unwrap();
+        if ok {
+            health.insert((kind.to_string(), candidate.to_string()), (0, 0.0));
+        } else {
+            let h = health.entry((kind.to_string(), candidate.to_string())).or_insert((0, 0.0));
+            h.0 += 1;
+            if h.0 >= 3 {
+                h.1 = now_secs() + 60.0;
+            }
+        }
+    }
+
+    fn try_group(
+        self: &Arc<Self>,
+        kind: &str,
+        group: &[String],
+        parallel: bool,
+        f: &Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>,
+    ) -> Result<Vec<u8>, String> {
+        if group.is_empty() {
+            return Err("empty upstream group".to_string());
+        }
+        if !parallel || group.len() == 1 {
+            let mut last_err = String::new();
+            for c in group {
+                match f(c) {
+                    Ok(resp) => {
+                        self.record_health(kind, c, true);
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        self.record_health(kind, c, false);
+                    }
+                }
+            }
+            return Err(last_err);
+        }
+        // Parallel: race all candidates, first success wins. Workers update
+        // health themselves so late failures still count after we return.
+        let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+        for c in group {
+            let tx = tx.clone();
+            let f = f.clone();
+            let srv = self.clone();
+            let kind = kind.to_string();
+            let c = c.clone();
+            std::thread::spawn(move || {
+                let result = f(&c);
+                srv.record_health(&kind, &c, result.is_ok());
+                let _ = tx.send(result);
+            });
+        }
+        drop(tx);
+        let mut last_err = String::new();
+        for result in rx {
+            match result {
+                Ok(resp) => return Ok(resp),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn try_upstreams(
+        self: &Arc<Self>,
+        kind: &str,
+        candidates: &[String],
+        f: Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>,
+    ) -> Result<Vec<u8>, String> {
         if candidates.is_empty() {
             return Err(format!("no {kind} upstreams configured"));
         }
+        let parallel = self.cfg.read().unwrap().upstream_mode == "parallel";
         let now = now_secs();
-        let (mut ordered, mut cooling) = (Vec::new(), Vec::new());
+        let (mut healthy, mut cooling) = (Vec::new(), Vec::new());
         {
             let health = self.health.lock().unwrap();
             for c in candidates {
                 match health.get(&(kind.to_string(), c.clone())) {
                     Some((_, until)) if *until > now => cooling.push(c.clone()),
-                    _ => ordered.push(c.clone()),
+                    _ => healthy.push(c.clone()),
                 }
             }
         }
-        ordered.append(&mut cooling); // cooling ones last = half-open retry
-        let mut last_err = String::new();
-        for c in &ordered {
-            match f(c) {
-                Ok(resp) => {
-                    self.health.lock().unwrap().insert((kind.to_string(), c.clone()), (0, 0.0));
-                    return Ok(resp);
-                }
-                Err(e) => {
-                    last_err = e;
-                    let mut health = self.health.lock().unwrap();
-                    let h = health.entry((kind.to_string(), c.clone())).or_insert((0, 0.0));
-                    h.0 += 1;
-                    if h.0 >= 3 {
-                        h.1 = now_secs() + 60.0;
-                    }
+        // Healthy group first; cooling ones are the half-open fallback.
+        match self.try_group(kind, &healthy, parallel, &f) {
+            Ok(resp) => Ok(resp),
+            Err(e1) => {
+                if cooling.is_empty() {
+                    Err(format!("all {kind} upstreams failed: {e1}"))
+                } else {
+                    self.try_group(kind, &cooling, parallel, &f)
+                        .map_err(|e2| format!("all {kind} upstreams failed: {e2}"))
                 }
             }
         }
-        Err(format!("all {kind} upstreams failed: {last_err}"))
     }
 
-    pub fn query_proxy(&self, packet: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn query_proxy(self: &Arc<Self>, packet: &[u8]) -> Result<Vec<u8>, String> {
         let (ups, timeout, f) = {
             let cfg = self.cfg.read().unwrap();
             (cfg.proxy_upstreams.clone(), cfg.timeout, self.udp_fn.read().unwrap().clone())
         };
-        self.try_upstreams("proxy", &ups, |up| f(packet, up, timeout))
+        let packet = Arc::new(packet.to_vec());
+        self.try_upstreams("proxy", &ups, Arc::new(move |up: &str| f(&packet, up, timeout)))
     }
 
-    pub fn query_direct(&self, packet: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn query_direct(self: &Arc<Self>, packet: &[u8]) -> Result<Vec<u8>, String> {
         let (ups, timeout, f) = {
             let cfg = self.cfg.read().unwrap();
             (cfg.direct_upstreams.clone(), cfg.timeout, self.udp_fn.read().unwrap().clone())
         };
-        self.try_upstreams("direct", &ups, |up| f(packet, up, timeout))
+        let packet = Arc::new(packet.to_vec());
+        self.try_upstreams("direct", &ups, Arc::new(move |up: &str| f(&packet, up, timeout)))
     }
 
-    pub fn query_doh(&self, packet: &[u8]) -> Result<Vec<u8>, String> {
-        let (urls, socks5, timeout, f) = {
+    pub fn query_doh(self: &Arc<Self>, packet: &[u8]) -> Result<Vec<u8>, String> {
+        self.query_doh_prefer(packet, false)
+    }
+
+    /// DoH with optional Google-first ordering (realip names) and ECS.
+    pub fn query_doh_prefer(self: &Arc<Self>, packet: &[u8], prefer_google: bool) -> Result<Vec<u8>, String> {
+        let (mut urls, socks5, timeout, ecs, f) = {
             let cfg = self.cfg.read().unwrap();
-            (cfg.doh_urls.clone(), cfg.socks5.clone(), cfg.timeout, self.doh_fn.read().unwrap().clone())
+            (
+                cfg.doh_urls.clone(),
+                cfg.socks5.clone(),
+                cfg.timeout,
+                cfg.ecs_subnet.clone(),
+                self.doh_fn.read().unwrap().clone(),
+            )
         };
-        self.try_upstreams("doh", &urls, |url| f(packet, url, &socks5, timeout))
+        if prefer_google {
+            urls = order_google_first(&urls);
+        }
+        let packet = Arc::new(append_ecs(packet, &ecs));
+        self.try_upstreams("doh", &urls, Arc::new(move |url: &str| f(&packet, url, &socks5, timeout)))
     }
 
     fn log(&self, client: &str, qname: &str, qtype: u16, matched: &str, decision: &str) {
@@ -225,7 +344,98 @@ impl Server {
         log.truncate(500);
     }
 
-    pub fn resolve(&self, packet: &[u8], client_ip: &str) -> Option<Vec<u8>> {
+    fn store_cache(&self, key: CacheKey, resp: &[u8]) {
+        let ttl = min_ttl(resp);
+        let neg = if ttl.is_none() { negative_ttl(resp) } else { None };
+        if ttl.is_none() && neg.is_none() {
+            return;
+        }
+        let (min_ttl_cfg, cache_max_ttl) = {
+            let cfg = self.cfg.read().unwrap();
+            (cfg.min_ttl, cfg.cache_max_ttl)
+        };
+        let store_ttl = ttl
+            .map(|t| effective_cache_ttl(t, min_ttl_cfg, cache_max_ttl))
+            .unwrap_or_else(|| effective_negative_ttl(neg.unwrap(), min_ttl_cfg));
+        self.cache.lock().unwrap().insert(key, (now_secs() + store_ttl as f64, resp.to_vec()));
+        self.save_cache();
+    }
+
+    /// Fetch from the route's upstream group, applying IP-range filtering.
+    /// Returns (response, final_route, final_matched_label).
+    fn fetch_upstream(
+        self: &Arc<Self>,
+        packet: &[u8],
+        route: &str,
+        matched: &str,
+        qtype: u16,
+        listed: bool,
+    ) -> Result<(Vec<u8>, String, String), String> {
+        let (direct_nets, foreign_nets, prefer_google) = {
+            let cfg = self.cfg.read().unwrap();
+            (cfg.direct_nets.clone(), cfg.foreign_nets.clone(), cfg.realip_prefer_google)
+        };
+        let mut route = route.to_string();
+        let mut matched = matched.to_string();
+        let mut resp = match route.as_str() {
+            "realip" => self.query_doh_prefer(packet, prefer_google)?,
+            "proxy" => self.query_proxy(packet)?,
+            _ => self.query_direct(packet)?,
+        };
+        // IP-range filtering on A/AAAA answers.
+        if (qtype == QTYPE_A || qtype == QTYPE_AAAA) && (!direct_nets.is_empty() || !foreign_nets.is_empty()) {
+            let ips = parse_response(&resp).ips;
+            let in_direct = ips.iter().any(|ip| direct_nets.iter().any(|n| n.contains(ip)));
+            if (route == "proxy" || route == "realip") && in_direct {
+                // Answer IP is in 直连IP段: force direct regardless of lists.
+                if let Ok(direct_resp) = self.query_direct(packet) {
+                    resp = direct_resp;
+                    route = "direct".to_string();
+                    matched = "直连IP段".to_string();
+                }
+            } else if route == "direct"
+                && !ips.is_empty()
+                && !in_direct
+                && !foreign_nets.is_empty()
+                && ips.iter().all(|ip| foreign_nets.iter().any(|n| n.contains(ip)))
+            {
+                // Direct answer contains only 国外IP段 IPs: treat as polluted.
+                if listed {
+                    if let Ok(doh_resp) = self.query_doh(packet) {
+                        resp = doh_resp;
+                        matched = "国外IP段(污染重试)".to_string();
+                    } // keep original direct answer on DoH failure
+                }
+            }
+        }
+        Ok((resp, route, matched))
+    }
+
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        key: CacheKey,
+        packet: Vec<u8>,
+        route: String,
+        matched: String,
+        qtype: u16,
+        listed: bool,
+    ) {
+        {
+            let mut refreshing = self.refreshing.lock().unwrap();
+            if !refreshing.insert(key.clone()) {
+                return; // a refresh for this key is already running
+            }
+        }
+        let srv = self.clone();
+        std::thread::spawn(move || {
+            if let Ok((resp, _, _)) = srv.fetch_upstream(&packet, &route, &matched, qtype, listed) {
+                srv.store_cache(key.clone(), &resp);
+            }
+            srv.refreshing.lock().unwrap().remove(&key);
+        });
+    }
+
+    pub fn resolve(self: &Arc<Self>, packet: &[u8], client_ip: &str) -> Option<Vec<u8>> {
         let (qname, qtype, _qclass, qend) = parse_question(packet)?;
         let cfg = self.cfg.read().unwrap();
         let f = cfg.features;
@@ -267,65 +477,48 @@ impl Server {
             return Some(build_empty_response(packet, qend, 0));
         }
         let no_cache = matched == "DDNS名单";
-        let key: CacheKey = (route.clone(), qname.clone(), qtype, cfg.client_ips.contains(client_ip));
+        let listed = cfg.client_ips.contains(client_ip);
+        let key: CacheKey = (route.clone(), qname.clone(), qtype, listed);
+        let optimistic = cfg.optimistic_cache;
+        let stale_ttl = cfg.stale_ttl as f64;
         let mut stale: Option<Vec<u8>> = None;
         if f.cache && !no_cache {
             let hit = self.cache.lock().unwrap().get(&key).cloned();
             if let Some((expiry, resp)) = hit {
-                if expiry > now_secs() {
+                let now = now_secs();
+                if expiry > now {
                     let mut resp = resp;
                     resp[0..2].copy_from_slice(&packet[0..2]);
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     self.log(client_ip, &qname, qtype, &matched, &format!("{route} (cache)"));
                     return Some(resp);
                 }
-                stale = Some(resp);
-            }
-        }
-        let listed = cfg.client_ips.contains(client_ip);
-        let has_nets = !cfg.direct_nets.is_empty() || !cfg.foreign_nets.is_empty();
-        let direct_nets = cfg.direct_nets.clone();
-        let foreign_nets = cfg.foreign_nets.clone();
-        let cache_max_ttl = cfg.cache_max_ttl;
-        drop(cfg);
-
-        let result = (|| -> Result<Vec<u8>, String> {
-            let mut resp = match route.as_str() {
-                "realip" => self.query_doh(packet)?,
-                "proxy" => self.query_proxy(packet)?,
-                _ => self.query_direct(packet)?,
-            };
-            // IP-range filtering on A/AAAA answers.
-            if (qtype == QTYPE_A || qtype == QTYPE_AAAA) && has_nets {
-                let ips = parse_response(&resp).ips;
-                let in_direct = ips.iter().any(|ip| direct_nets.iter().any(|n| n.contains(ip)));
-                if (route == "proxy" || route == "realip") && in_direct {
-                    // Answer IP is in 直连IP段: force direct regardless of lists.
-                    if let Ok(direct_resp) = self.query_direct(packet) {
-                        resp = direct_resp;
-                        route = "direct".to_string();
-                        matched = "直连IP段".to_string();
-                    }
-                } else if route == "direct"
-                    && !ips.is_empty()
-                    && !in_direct
-                    && !foreign_nets.is_empty()
-                    && ips.iter().all(|ip| foreign_nets.iter().any(|n| n.contains(ip)))
-                {
-                    // Direct answer contains only 国外IP段 IPs: treat as polluted.
-                    if listed {
-                        if let Ok(doh_resp) = self.query_doh(packet) {
-                            resp = doh_resp;
-                            matched = "国外IP段(污染重试)".to_string();
-                        } // keep original direct answer on DoH failure
-                    }
+                if expiry + stale_ttl > now {
+                    stale = Some(resp);
                 }
             }
-            Ok(resp)
-        })();
+        }
+        drop(cfg);
 
+        // Optimistic cache: answer stale immediately, refresh in background.
+        if optimistic {
+            if let Some(stale_resp) = &stale {
+                self.spawn_refresh(key.clone(), packet.to_vec(), route.clone(), matched.clone(), qtype, listed);
+                let mut resp = stale_resp.clone();
+                resp[0..2].copy_from_slice(&packet[0..2]);
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.log(client_ip, &qname, qtype, &matched, &format!("{route} (stale-refresh)"));
+                return Some(resp);
+            }
+        }
+
+        let result = self.fetch_upstream(packet, &route, &matched, qtype, listed);
         let resp = match result {
-            Ok(r) => r,
+            Ok((r, final_route, final_matched)) => {
+                route = final_route;
+                matched = final_matched;
+                r
+            }
             Err(e) => {
                 eprintln!("[warn] {qname} route={route}: {e}");
                 if f.serve_stale {
@@ -340,12 +533,8 @@ impl Server {
                 return Some(build_empty_response(packet, qend, 2));
             }
         };
-        let ttl = min_ttl(&resp);
-        let neg = if ttl.is_none() { negative_ttl(&resp) } else { None };
-        if f.cache && !no_cache && (ttl.is_some() || neg.is_some()) {
-            let store_ttl = ttl.map(|t| t.min(cache_max_ttl)).unwrap_or_else(|| neg.unwrap());
-            self.cache.lock().unwrap().insert(key, (now_secs() + store_ttl as f64, resp.clone()));
-            self.save_cache();
+        if f.cache && !no_cache {
+            self.store_cache(key, &resp);
         }
         self.log(client_ip, &qname, qtype, &matched, &route);
         Some(resp)

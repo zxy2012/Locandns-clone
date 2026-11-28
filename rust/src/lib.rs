@@ -1,6 +1,6 @@
-//! LocalDNS clone (Rust port of localdns.py).
+//! LocalDNS clone.
 //!
-//! Behavior parity with the Python version:
+//! Behavior:
 //! - Listed clients: realip match -> foreign DoH (real IPs); else -> proxy upstream (FakeIP).
 //! - Unlisted clients: direct upstreams (unless listed_proxy_only is off).
 //! - PCDN: name in PCDN list AND matching PCDN IPv4 rule -> A empty; IPv6 rule -> AAAA empty.

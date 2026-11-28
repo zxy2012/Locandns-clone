@@ -266,8 +266,19 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                     .iter()
                     .map(|(k, label)| format!("<tr><td><a href=\"/lists/{k}\">{label}</a></td><td class=num>{}</td></tr>", cfg.lists[*k].len()))
                     .collect();
+                let mode_sel = |m: &str| if cfg.upstream_mode == m { " selected" } else { "" };
+                let opts = format!(
+                    "<div class=feat><label class=sw><span>上游策略</span><select name=upstream_mode><option value=failover{}>主备故障转移</option><option value=parallel{}>并发最快</option></select></label><label class=sw><span>乐观缓存</span><input type=checkbox name=optimistic_cache{}><span class=tk></span></label><label class=sw><span>realip 优先 Google</span><input type=checkbox name=realip_prefer_google{}><span class=tk></span></label><label class=sw><span>最小 TTL（秒）</span><input type=number name=min_ttl min=0 max=300 value={}></label><label class=sw><span>过期保留（秒）</span><input type=number name=stale_ttl min=0 value={}></label><label class=sw><span>ECS 子网</span><input type=text name=ecs_subnet value=\"{}\" placeholder=\"2409:8a30::/32\"></label></div>",
+                    mode_sel("failover"),
+                    mode_sel("parallel"),
+                    if cfg.optimistic_cache { " checked" } else { "" },
+                    if cfg.realip_prefer_google { " checked" } else { "" },
+                    cfg.min_ttl,
+                    cfg.stale_ttl,
+                    esc(&cfg.ecs_subnet)
+                );
                 let body = format!(
-                    "<div class=gauges>{stats}</div><div class=card id=features><h2>功能开关</h2><form method=post action=/features><div class=feat>{rows}</div><p><button>保存开关</button></p></form></div><div class=card><h2>名单概览</h2><div class=tw><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div></div>"
+                    "<div class=gauges>{stats}</div><div class=card id=features><h2>功能开关</h2><form method=post action=/features><div class=feat>{rows}</div>{opts}<p><button>保存开关</button></p></form></div><div class=card><h2>名单概览</h2><div class=tw><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div></div>"
                 );
                 Response::html(page("状态总览", &body, "home", srv, &cfg), 200)
             }
@@ -374,6 +385,12 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                 for (k, _) in FEATURE_DEFS {
                     cfg.raw["features"][k] = json!(form_has(&form, k));
                 }
+                cfg.raw["upstream_mode"] = json!(if form_val(&form, "upstream_mode") == "parallel" { "parallel" } else { "failover" });
+                cfg.raw["optimistic_cache"] = json!(form_has(&form, "optimistic_cache"));
+                cfg.raw["realip_prefer_google"] = json!(form_has(&form, "realip_prefer_google"));
+                cfg.raw["min_ttl"] = json!(form_val(&form, "min_ttl").parse::<u64>().unwrap_or(60).min(300));
+                cfg.raw["stale_ttl"] = json!(form_val(&form, "stale_ttl").parse::<u64>().unwrap_or(3600));
+                cfg.raw["ecs_subnet"] = json!(form_val(&form, "ecs_subnet").trim());
                 let _ = cfg.save();
             }
             srv.reload();

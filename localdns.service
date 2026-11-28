@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/localdns-clone
-ExecStart=/usr/bin/python3 /opt/localdns-clone/localdns.py -c /opt/localdns-clone/config.json
+ExecStart=/opt/localdns-clone/localdns -c /opt/localdns-clone/config.json
 Restart=on-failure
 RestartSec=3
 # Binding port 53 needs privilege; either run as root or grant the capability:

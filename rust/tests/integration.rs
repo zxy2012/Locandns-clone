@@ -1,5 +1,6 @@
-//! Integration tests ported from test_localdns.py (stub upstreams, no external network).
-use localdns::dns::{ancount, parse_question};
+//! Integration tests with stub upstreams (no external network).
+use localdns::dns::{ancount, append_ecs, effective_cache_ttl, effective_negative_ttl, parse_question};
+use localdns::server::{doh_query, order_google_first};
 use localdns::rules::Rule;
 use localdns::{Config, Server};
 use serde_json::json;
@@ -26,6 +27,10 @@ fn build_query(name: &str, qtype: u16) -> Vec<u8> {
 }
 
 fn build_answer(query: &[u8], ip_bytes: &[u8], qtype: u16) -> Vec<u8> {
+    build_answer_ttl(query, ip_bytes, qtype, 60)
+}
+
+fn build_answer_ttl(query: &[u8], ip_bytes: &[u8], qtype: u16, ttl: u32) -> Vec<u8> {
     let (_, _, _, qend) = parse_question(query).unwrap();
     let tid = u16::from_be_bytes([query[0], query[1]]);
     let mut out = Vec::new();
@@ -36,7 +41,7 @@ fn build_answer(query: &[u8], ip_bytes: &[u8], qtype: u16) -> Vec<u8> {
     out.extend_from_slice(&[0xC0, 0x0C]);
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
     out.extend_from_slice(&(ip_bytes.len() as u16).to_be_bytes());
     out.extend_from_slice(ip_bytes);
     out
@@ -448,4 +453,207 @@ fn test_panel_login_and_hot_reload() {
     let (code, _, body) = http_request(port, &format!("GET /logs HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\n\r\n"));
     assert_eq!(code, 200);
     assert!(body.contains("blocked.example.com"));
+}
+
+#[test]
+fn test_parallel_fastest_wins() {
+    let cfg = json!({
+        "port": 0, "client_ips": ["127.0.0.1"],
+        "proxy_upstreams": ["slow:1", "fast:2"],
+        "direct_upstreams": ["127.0.0.1:9"],
+        "upstream_mode": "parallel",
+        "socks5": ""
+    });
+    let path = write_cfg("test_cfg_parallel_rs.json", cfg);
+    let srv = Server::new(Config::load(&path).unwrap());
+    *srv.udp_fn.write().unwrap() = Arc::new(|packet: &[u8], server: &str, _t: f64| {
+        if server.starts_with("slow") {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(build_answer(packet, &[10, 0, 0, 1], 1))
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(build_answer(packet, &[10, 0, 0, 2], 1))
+        }
+    });
+    let start = std::time::Instant::now();
+    let resp = srv.resolve(&build_query("parallel.example.com", 1), "127.0.0.1").unwrap();
+    assert!(resp.windows(4).any(|w| w == [10, 0, 0, 2]), "fastest answer should win");
+    assert!(start.elapsed() < std::time::Duration::from_millis(250), "should not wait for slow upstream");
+}
+
+#[test]
+fn test_google_first_and_ecs() {
+    let ordered = order_google_first(&[
+        "https://cloudflare-dns.com/dns-query".to_string(),
+        "https://dns.google/dns-query".to_string(),
+        "https://example.net/dns-query".to_string(),
+    ]);
+    assert_eq!(ordered[0], "https://dns.google/dns-query");
+    assert_eq!(ordered[1], "https://cloudflare-dns.com/dns-query");
+
+    // ECS option bytes: family 2, prefix 32, address 2409:8a30
+    let q = build_query("rr1---sn-abc.googlevideo.com", 28);
+    let with_ecs = append_ecs(&q, "2409:8a30::/32");
+    assert_eq!(u16::from_be_bytes([with_ecs[10], with_ecs[11]]), 1, "ARCOUNT bumped for OPT");
+    let expect: [u8; 12] = [0, 8, 0, 8, 0, 2, 32, 0, 0x24, 0x09, 0x8a, 0x30];
+    assert!(with_ecs.windows(12).any(|w| w == expect), "ECS option present");
+    // Merging into existing OPT keeps ARCOUNT at 1.
+    let twice = append_ecs(&with_ecs, "2409:8a30::/32");
+    assert_eq!(u16::from_be_bytes([twice[10], twice[11]]), 1);
+    // Empty/invalid subnet leaves packet unchanged.
+    assert_eq!(append_ecs(&q, ""), q);
+    assert_eq!(append_ecs(&q, "not-an-ip"), q);
+
+    // realip resolution tries Google first and sends ECS.
+    let cfg = json!({
+        "port": 0, "client_ips": ["127.0.0.1"],
+        "proxy_upstreams": ["127.0.0.1:9"],
+        "direct_upstreams": ["127.0.0.1:9"],
+        "foreign_doh_urls": ["https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"],
+        "realip_prefer_google": true,
+        "ecs_subnet": "2409:8a30::/32",
+        "realip_list": ["regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$"],
+        "socks5": ""
+    });
+    let path = write_cfg("test_cfg_ecs_rs.json", cfg);
+    let srv = Server::new(Config::load(&path).unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    {
+        let seen = seen.clone();
+        *srv.doh_fn.write().unwrap() = Arc::new(move |packet: &[u8], url: &str, _s: &str, _t: f64| {
+            seen.lock().unwrap().push((url.to_string(), packet.to_vec()));
+            Ok(build_answer(packet, &V6, 28))
+        });
+    }
+    let resp = srv.resolve(&build_query("rr7---sn-ecs.googlevideo.com", 28), "127.0.0.1").unwrap();
+    assert_eq!(ancount(&resp), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "https://dns.google/dns-query");
+    assert!(seen[0].1.windows(12).any(|w| w == expect), "DoH query carries ECS");
+}
+
+#[test]
+fn test_min_ttl_floor_and_optimistic_cache() {
+    assert_eq!(effective_cache_ttl(5, 60, 600), 60);
+    assert_eq!(effective_cache_ttl(900, 60, 600), 600);
+    assert_eq!(effective_negative_ttl(30, 60), 60);
+    assert_eq!(effective_negative_ttl(9999, 60), 3600);
+
+    // min_ttl floor: answer TTL 1 is cached for ~60s.
+    let cache_file = "/tmp/test_cache_minttl_rs.json";
+    let _ = std::fs::remove_file(cache_file);
+    let cfg = json!({
+        "port": 0, "client_ips": ["127.0.0.1"],
+        "proxy_upstreams": ["good:1"],
+        "direct_upstreams": ["127.0.0.1:9"],
+        "min_ttl": 60, "optimistic_cache": true, "stale_ttl": 3600,
+        "cache_file": cache_file,
+        "socks5": ""
+    });
+    let path = write_cfg("test_cfg_minttl_rs.json", cfg);
+    let srv = Server::new(Config::load(&path).unwrap());
+    *srv.udp_fn.write().unwrap() = Arc::new(|packet: &[u8], _s: &str, _t: f64| {
+        Ok(build_answer_ttl(packet, &[10, 1, 1, 1], 1, 1))
+    });
+    let resp = srv.resolve(&build_query("minttl.example.com", 1), "127.0.0.1").unwrap();
+    assert_eq!(ancount(&resp), 1);
+    srv.save_cache();
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(cache_file).unwrap()).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    assert!(entries[0]["expiry"].as_f64().unwrap() > now + 50.0, "TTL floored to min_ttl");
+
+    // Optimistic: stale served immediately while refresh runs in background.
+    let cfg = json!({
+        "port": 0, "client_ips": ["127.0.0.1"],
+        "proxy_upstreams": ["good:1"],
+        "direct_upstreams": ["127.0.0.1:9"],
+        "min_ttl": 0, "optimistic_cache": true, "stale_ttl": 3600,
+        "socks5": ""
+    });
+    let path = write_cfg("test_cfg_optimistic_rs.json", cfg);
+    let srv = Server::new(Config::load(&path).unwrap());
+    let phase = Arc::new(AtomicUsize::new(0));
+    {
+        let phase = phase.clone();
+        *srv.udp_fn.write().unwrap() = Arc::new(move |packet: &[u8], _s: &str, _t: f64| {
+            if phase.load(Ordering::Relaxed) == 0 {
+                Ok(build_answer_ttl(packet, &[10, 2, 2, 1], 1, 1))
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok(build_answer_ttl(packet, &[10, 2, 2, 2], 1, 60))
+            }
+        });
+    }
+    let resp = srv.resolve(&build_query("optimistic.example.com", 1), "127.0.0.1").unwrap();
+    assert!(resp.windows(4).any(|w| w == [10, 2, 2, 1]));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    phase.store(1, Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    let resp = srv.resolve(&build_query("optimistic.example.com", 1), "127.0.0.1").unwrap();
+    assert!(resp.windows(4).any(|w| w == [10, 2, 2, 1]), "stale answer served");
+    assert!(start.elapsed() < std::time::Duration::from_millis(200), "stale served without waiting");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let resp = srv.resolve(&build_query("optimistic.example.com", 1), "127.0.0.1").unwrap();
+    assert!(resp.windows(4).any(|w| w == [10, 2, 2, 2]), "background refresh updated cache");
+}
+
+#[test]
+fn test_doh_connection_reuse() {
+    // Keep-alive stub: counts accepted TCP connections, serves many requests per conn.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let c = conns.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            c.fetch_add(1, Ordering::Relaxed);
+            std::thread::spawn(move || loop {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let header_end;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = pos + 4;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                    .unwrap_or(0);
+                while buf.len() < header_end + len {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let resp = build_answer(&buf[header_end..header_end + len], &V6, 28);
+                if stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n", resp.len()).as_bytes())
+                    .is_err()
+                {
+                    return;
+                }
+                if stream.write_all(&resp).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/dns-query");
+    let q = build_query("reuse.example.com", 28);
+    let r1 = doh_query(&q, &url, "", 3.0).unwrap();
+    let r2 = doh_query(&q, &url, "", 3.0).unwrap();
+    assert_eq!(ancount(&r1), 1);
+    assert_eq!(ancount(&r2), 1);
+    assert_eq!(conns.load(Ordering::Relaxed), 1, "second query reuses pooled connection");
 }

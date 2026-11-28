@@ -1,6 +1,5 @@
 config.json
-__pycache__/
-*.pyc
+cache.json
 *.tmp
 
 # rust build
