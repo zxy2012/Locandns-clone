@@ -1,6 +1,6 @@
 # LocalDNS 克隆
 
-Python 标准库实现的 DNS 服务器，复刻 LocalDNS 的核心行为。无第三方依赖。
+复刻 LocalDNS 核心行为的 DNS 服务器。Python 版（标准库，零依赖）与 Rust 版（`rust/`，单文件二进制）行为一致，配置通用。
 
 ![面板](docs/panel.svg)
 
@@ -33,6 +33,18 @@ python3 localdns.py -c config.json
 ```
 
 面板默认 http://127.0.0.1:9099 。正式部署到 53 端口需要 root 或 CAP_NET_BIND_SERVICE，建议先在 5353 测试。
+
+## Rust 版
+
+`rust/` 是同一程序的 Rust 重写（serde_json + regex + ureq），配置与 Python 版通用，编译成单个二进制：
+
+```bash
+cd rust
+cargo build --release
+./target/release/localdns -c ../config.json
+```
+
+测试：`cargo test`（集成测试移植自 `test_localdns.py` 的全部场景）。
 
 ## systemd 部署
 
