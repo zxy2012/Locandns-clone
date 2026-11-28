@@ -541,16 +541,28 @@ h1 .sub{display:block;font-size:11px;color:var(--mut);letter-spacing:4px;margin-
 .stat:hover{transform:translateY(-2px);border-color:var(--line2);box-shadow:0 0 18px rgba(34,211,238,.2)}
 .stat .v{font-family:Consolas,monospace;font-size:24px;color:var(--cy);text-shadow:0 0 12px rgba(34,211,238,.65)}
 .stat .k{font-size:12px;color:var(--mut);letter-spacing:2px;margin-top:4px}
-.gauges{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:16px 0}
-.gauge{background:linear-gradient(165deg,rgba(13,25,48,.72),rgba(6,12,26,.8));border:1px solid var(--line);border-radius:18px;padding:16px 10px 12px;text-align:center;transition:all .2s;box-shadow:inset 0 1px 0 rgba(165,243,252,.07),0 8px 28px rgba(0,0,0,.4)}
+.gauges{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;margin:16px 0}
+.gauge{background:linear-gradient(165deg,rgba(13,25,48,.72),rgba(6,12,26,.8));border:1px solid var(--line);border-radius:18px;padding:16px 14px 14px;text-align:center;transition:all .2s;box-shadow:inset 0 1px 0 rgba(165,243,252,.07),0 8px 28px rgba(0,0,0,.4)}
 .gauge:hover{transform:translateY(-3px);border-color:var(--cy);box-shadow:0 0 26px rgba(34,211,238,.28)}
-.gauge svg{width:100%;max-width:180px;height:auto;display:block;margin:0 auto}
+.gauge svg{width:100%;max-width:400px;height:auto;display:block;margin:0 auto}
+.gauge.ring svg{max-width:250px}
 .gauge .gv{font-family:Consolas,"SF Mono",monospace;font-size:21px;color:#a5f3fc;text-shadow:0 0 12px rgba(34,211,238,.8)}
-.gauge .gk{font-size:12px;color:var(--mut);letter-spacing:3px;margin-top:2px}
-.gauge .gs{font-size:11px;color:#5b7296;font-family:Consolas,monospace;margin-top:3px}
-.needle{transition:transform 1s cubic-bezier(.34,1.4,.64,1);transform-origin:90px 92px}
+.gauge .gk{font-size:12px;color:var(--mut);letter-spacing:3px;margin-top:4px}
+.legend{margin-top:8px;text-align:left}
+.lrow{display:flex;align-items:center;gap:8px;padding:5px 8px;border-top:1px solid rgba(56,189,248,.1);font-size:13px}
+.lrow .dot2{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
+.lrow .lk{color:#c7d8f2;letter-spacing:1px}
+.lrow .lv{margin-left:auto;font-family:Consolas,monospace;font-size:15px}
+.lrow .ls{color:#5b7296;font-family:Consolas,monospace;font-size:11px;margin-left:8px}
+.upchip{grid-column:1/-1;display:flex;align-items:center;gap:16px;background:linear-gradient(165deg,rgba(13,25,48,.72),rgba(6,12,26,.8));border:1px solid var(--line);border-radius:14px;padding:10px 18px;box-shadow:inset 0 1px 0 rgba(165,243,252,.07)}
+.upchip svg{width:96px;height:auto;flex:0 0 auto}
+.upchip .uv{font-family:Consolas,monospace;font-size:22px;color:#a5f3fc;text-shadow:0 0 12px rgba(34,211,238,.8)}
+.upchip .uk{font-size:12px;color:var(--mut);letter-spacing:3px}
+.upchip .us{color:#5b7296;font-size:11px;font-family:Consolas,monospace;margin-left:auto}
+.needle{transition:transform 1s cubic-bezier(.34,1.4,.64,1)}
 .arc{transition:stroke-dashoffset 1s ease}
 .tick{stroke:rgba(125,147,184,.5);stroke-width:1.4}
+@media(max-width:820px){.gauges{grid-template-columns:1fr}.upchip{flex-wrap:wrap}.upchip .us{margin-left:0}}
 .feat{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
 .sw{display:flex;justify-content:space-between;align-items:center;background:rgba(8,20,40,.5);border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:pointer;transition:all .18s;font-size:14px}
 .sw:hover{border-color:var(--line2)}
@@ -598,21 +610,33 @@ def _fmt_uptime(sec):
     m, s = divmod(sec, 60)
     return (f"{d}天 " if d else "") + f"{h:02d}:{m:02d}:{s:02d}"
 
-def _gauge_ratio(label, frac, value_text, sub=""):
-    frac = max(0.0, min(1.0, frac))
-    arc_len = 219.9
-    off = arc_len * (1 - frac)
-    ang = -90 + 180 * frac
+def _gauge_ratios(items):
+    """One large semicircular dial, three colored needles/arcs. items: (label, frac, value_text, sub, color)."""
+    cx, cy = 180, 172
+    radii = (152, 128, 104)
+    parts = []
     ticks = "".join(
-        f'<line class=tick x1="{90 + 62 * _cos(a):.1f}" y1="{92 - 62 * _sin(a):.1f}" x2="{90 + 70 * _cos(a):.1f}" y2="{92 - 70 * _sin(a):.1f}"/>'
+        f'<line class=tick x1="{cx + 160 * _cos(a):.1f}" y1="{cy - 160 * _sin(a):.1f}" x2="{cx + 168 * _cos(a):.1f}" y2="{cy - 168 * _sin(a):.1f}"/>'
         for a in (0, 30, 60, 90, 120, 150, 180))
-    return (f'<div class=gauge><svg viewBox="0 0 180 118">'
-            f'<path d="M20 92 A70 70 0 0 1 160 92" fill=none stroke="rgba(56,189,248,.15)" stroke-width=10 stroke-linecap=round/>'
-            f'<path class=arc d="M20 92 A70 70 0 0 1 160 92" fill=none stroke="#22d3ee" stroke-width=10 stroke-linecap=round stroke-dasharray="{arc_len}" stroke-dashoffset="{off:.1f}" style="filter:drop-shadow(0 0 6px rgba(34,211,238,.8))"/>'
-            f'{ticks}<g class=needle style="transform:rotate({ang:.1f}deg)"><line x1=90 y1=92 x2=90 y2=38 stroke="#a5f3fc" stroke-width=3 stroke-linecap=round style="filter:drop-shadow(0 0 4px rgba(165,243,252,.9))"/></g>'
-            f'<circle cx=90 cy=92 r=7 fill="#0e7490" stroke="#22d3ee" stroke-width=2/>'
-            f'<text x=90 y=114 text-anchor=middle class=gv fill="#a5f3fc">{html.escape(value_text)}</text></svg>'
-            f'<div class=gk>{label}</div><div class=gs>{html.escape(sub)}</div></div>')
+    needles = ""
+    for (label, frac, value_text, sub, color), r in zip(items, radii):
+        frac = max(0.0, min(1.0, frac))
+        arc_len = 3.14159 * r
+        off = arc_len * (1 - frac)
+        ang = -90 + 180 * frac
+        parts.append(
+            f'<path d="M{cx - r} {cy} A{r} {r} 0 0 1 {cx + r} {cy}" fill=none stroke="rgba(56,189,248,.13)" stroke-width=11 stroke-linecap=round/>'
+            f'<path class=arc d="M{cx - r} {cy} A{r} {r} 0 0 1 {cx + r} {cy}" fill=none stroke="{color}" stroke-width=11 stroke-linecap=round stroke-dasharray="{arc_len:.1f}" stroke-dashoffset="{off:.1f}" style="filter:drop-shadow(0 0 6px {color})"/>')
+        needles += (f'<g class=needle style="transform:rotate({ang:.1f}deg);transform-origin:{cx}px {cy}px">'
+                    f'<line x1={cx} y1={cy} x2={cx} y2={cy - r + 16} stroke="{color}" stroke-width=3 stroke-linecap=round style="filter:drop-shadow(0 0 4px {color})"/></g>')
+    legend = "".join(
+        f'<div class=lrow><span class=dot2 style="background:{color};box-shadow:0 0 8px {color}"></span>'
+        f'<span class=lk>{html.escape(label)}</span><span class=lv style="color:{color}">{html.escape(value_text)}</span>'
+        f'<span class=ls>{html.escape(sub)}</span></div>'
+        for label, frac, value_text, sub, color in items)
+    return (f'<div class=gauge><svg viewBox="0 0 360 190">{"".join(parts)}{ticks}{needles}'
+            f'<circle cx={cx} cy={cy} r=9 fill="#0e7490" stroke="#22d3ee" stroke-width=2/></svg>'
+            f'<div class=gk>比率总览</div><div class=legend>{legend}</div></div>')
 
 def _cos(deg):
     import math
@@ -622,22 +646,46 @@ def _sin(deg):
     import math
     return math.sin(math.radians(deg))
 
-def _gauge_count(label, value, sub="", maxv=None):
+def _frac_log(value, maxv=None):
     import math
     v = max(0, int(value))
     if maxv is None:
         maxv = 10 ** max(1, len(str(v))) if v else 10
         if maxv <= v:
             maxv *= 10
-    frac = math.log10(v + 1) / math.log10(maxv + 1) if maxv > 0 else 0
-    frac = max(0.0, min(1.0, frac))
-    circ = 263.9
-    off = circ * (1 - frac)
-    return (f'<div class=gauge><svg viewBox="0 0 120 120">'
-            f'<circle cx=60 cy=60 r=42 fill=none stroke="rgba(56,189,248,.15)" stroke-width=9/>'
-            f'<circle class=arc cx=60 cy=60 r=42 fill=none stroke="#22d3ee" stroke-width=9 stroke-linecap=round stroke-dasharray="{circ}" stroke-dashoffset="{off:.1f}" transform="rotate(-90 60 60)" style="filter:drop-shadow(0 0 6px rgba(34,211,238,.8))"/>'
-            f'<text x=60 y=67 text-anchor=middle class=gv fill="#a5f3fc">{v}</text></svg>'
-            f'<div class=gk>{label}</div><div class=gs>{html.escape(sub)}</div></div>')
+    if maxv <= 0:
+        return 0.0
+    return max(0.0, min(1.0, math.log10(v + 1) / math.log10(maxv + 1)))
+
+def _gauge_counts(main_value, rings):
+    """One ring dial: concentric arcs; center = main count. rings: (label, value, sub, color, maxv|None)."""
+    radii = (88, 73, 58, 43)
+    parts = ""
+    for (label, value, sub, color, maxv), r in zip(rings, radii):
+        frac = _frac_log(value, maxv)
+        circ = 2 * 3.14159 * r
+        off = circ * (1 - frac)
+        parts += (f'<circle cx=100 cy=100 r={r} fill=none stroke="rgba(56,189,248,.13)" stroke-width=8/>'
+                  f'<circle class=arc cx=100 cy=100 r={r} fill=none stroke="{color}" stroke-width=8 stroke-linecap=round stroke-dasharray="{circ:.1f}" stroke-dashoffset="{off:.1f}" transform="rotate(-90 100 100)" style="filter:drop-shadow(0 0 5px {color})"/>')
+    legend = "".join(
+        f'<div class=lrow><span class=dot2 style="background:{color};box-shadow:0 0 8px {color}"></span>'
+        f'<span class=lk>{html.escape(label)}</span><span class=lv style="color:{color}">{int(value)}</span>'
+        f'<span class=ls>{html.escape(sub)}</span></div>'
+        for label, value, sub, color, maxv in rings)
+    return (f'<div class="gauge ring"><svg viewBox="0 0 200 200">{parts}'
+            f'<text x=100 y=100 text-anchor=middle class=gv fill="#a5f3fc">{int(main_value)}</text>'
+            f'<text x=100 y=118 text-anchor=middle fill="#7d93b8" font-size=11>查询总数</text></svg>'
+            f'<div class=gk>计数总览</div><div class=legend>{legend}</div></div>')
+
+def _uptime_chip(up):
+    frac = (up % 86400) / 86400
+    arc_len = 3.14159 * 38
+    off = arc_len * (1 - frac)
+    return (f'<div class=upchip><svg viewBox="0 0 96 56">'
+            f'<path d="M10 48 A38 38 0 0 1 86 48" fill=none stroke="rgba(56,189,248,.15)" stroke-width=7 stroke-linecap=round/>'
+            f'<path class=arc d="M10 48 A38 38 0 0 1 86 48" fill=none stroke="#22d3ee" stroke-width=7 stroke-linecap=round stroke-dasharray="{arc_len:.1f}" stroke-dashoffset="{off:.1f}" style="filter:drop-shadow(0 0 5px rgba(34,211,238,.8))"/></svg>'
+            f'<div><div class=uv>{_fmt_uptime(up)}</div><div class=uk>运行时间</div></div>'
+            f'<span class=us>小弧按 24 小时满格</span></div>')
 
 def page(title, body, active="", srv=None):
     cfg = srv.cfg if srv is not None else None
@@ -698,15 +746,18 @@ class PanelHandler(BaseHTTPRequestHandler):
             ok_rate = (1 - fails / logn) if logn else 1.0
             up = time.time() - srv.started_at
             stats = "".join([
-                _gauge_ratio("缓存命中率", hit_rate, f"{hit_rate * 100:.1f}%", f"命中 {ch} / 查询 {qc}"),
-                _gauge_ratio("拦截占比", block_rate, f"{block_rate * 100:.1f}%", f"拦截 {blocked} / 日志 {logn}"),
-                _gauge_ratio("上游成功率", ok_rate, f"{ok_rate * 100:.1f}%", f"失败 {fails} / 日志 {logn}"),
-                _gauge_count("查询总数", qc, "累计查询"),
-                _gauge_count("日志条数", logn, "上限 500", maxv=500),
-                _gauge_count("名单条目", sum(len(cfg.lists[k]) for k, _ in LIST_DEFS), "全部名单合计"),
-                _gauge_count("订阅规则", sub_rules, "启用中的订阅"),
-                _gauge_count("名单客户端", len(cfg.lists["client_ips"]), "走代理的客户端"),
-                _gauge_ratio("运行时间", (up % 86400) / 86400, _fmt_uptime(up), "按 24 小时满格"),
+                _gauge_ratios([
+                    ("缓存命中率", hit_rate, f"{hit_rate * 100:.1f}%", f"命中 {ch} / 查询 {qc}", "#22d3ee"),
+                    ("拦截占比", block_rate, f"{block_rate * 100:.1f}%", f"拦截 {blocked} / 日志 {logn}", "#fb7185"),
+                    ("上游成功率", ok_rate, f"{ok_rate * 100:.1f}%", f"失败 {fails} / 日志 {logn}", "#34d399"),
+                ]),
+                _gauge_counts(qc, [
+                    ("日志条数", logn, "上限 500", "#22d3ee", 500),
+                    ("名单条目", sum(len(cfg.lists[k]) for k, _ in LIST_DEFS), "全部名单合计", "#38bdf8", None),
+                    ("订阅规则", sub_rules, "启用中的订阅", "#818cf8", None),
+                    ("名单客户端", len(cfg.lists["client_ips"]), "走代理的客户端", "#34d399", None),
+                ]),
+                _uptime_chip(up),
             ])
             rows = "".join(
                 f'<label class=sw><span>{label}</span><input type=checkbox name="{k}" {"checked" if cfg.features[k] else ""}><span class=tk></span></label>'
