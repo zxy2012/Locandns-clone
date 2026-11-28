@@ -1,1 +1,60 @@
-{"block_list":[],"cache_max_ttl":600,"client_ips":["10.10.10.111","10.10.10.199","10.10.10.200","10.10.10.250"],"ddns_list":[],"direct_ip_ranges":[],"direct_list":[],"direct_upstreams":["223.5.5.5:53","119.29.29.29:53"],"features":{"ad_block":true,"block_aaaa":false,"cache":true,"listed_proxy_only":true,"request_block":true,"serve_stale":false,"type_block":false},"foreign_doh_url":"https://dns.google/dns-query","foreign_ip_ranges":[],"listen":"0.0.0.0","panel_listen":"0.0.0.0","panel_port":9099,"pcdn_ipv4_rules":["regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$","regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"],"pcdn_ipv6_rules":[],"pcdn_list":["regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$","regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"],"port":5353,"proxy_list":[],"proxy_upstream":"10.10.10.9:9666","realip_list":["regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$","regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"],"redirects":[],"socks5":"10.10.10.9:7891","subscriptions":[],"upstream_timeout":3}
+{
+  "block_list": [],
+  "cache_max_ttl": 600,
+  "client_ips": [
+    "10.10.10.111",
+    "10.10.10.199",
+    "10.10.10.200",
+    "10.10.10.250"
+  ],
+  "ddns_list": [],
+  "direct_ip_ranges": [],
+  "direct_list": [],
+  "direct_upstreams": [
+    "223.5.5.5:53",
+    "119.29.29.29:53"
+  ],
+  "features": {
+    "ad_block": true,
+    "block_aaaa": false,
+    "cache": true,
+    "listed_proxy_only": true,
+    "request_block": true,
+    "serve_stale": false,
+    "type_block": false
+  },
+  "foreign_doh_url": "https://dns.google/dns-query",
+  "foreign_ip_ranges": [],
+  "listen": "0.0.0.0",
+  "panel_listen": "0.0.0.0",
+  "panel_port": 9099,
+  "pcdn_ipv4_rules": [
+    "regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$",
+    "regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"
+  ],
+  "pcdn_ipv6_rules": [],
+  "pcdn_list": [
+    "regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$",
+    "regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"
+  ],
+  "port": 5353,
+  "proxy_list": [],
+  "proxy_upstream": "10.10.10.9:9666",
+  "realip_list": [
+    "regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$",
+    "regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"
+  ],
+  "redirects": [],
+  "socks5": "10.10.10.9:7891",
+  "subscriptions": [],
+  "upstream_timeout": 3,
+  "panel_password": "",
+  "_panel_password_note": "设置 panel_password 后面板需要登录（Cookie 会话）；留空则不验证（兼容旧版）",
+  "proxy_upstreams": [
+    "10.10.10.9:9666"
+  ],
+  "foreign_doh_urls": [
+    "https://dns.google/dns-query"
+  ],
+  "cache_file": "cache.json"
+}

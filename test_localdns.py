@@ -212,5 +212,138 @@ class TestPhase2(unittest.TestCase):
         finally:
             httpd.shutdown()
 
+def build_nxdomain(query, soa_ttl=120, minimum=30):
+    name, qt, qc, qend = localdns.parse_question(query)
+    tid = struct.unpack(">H", query[:2])[0]
+    hdr = struct.pack(">HHHHHH", tid, 0x8183, 1, 0, 1, 0)
+    rdata = b"\x00\x00" + struct.pack(">IIIII", 1, 3600, 600, 86400, minimum)
+    rr = b"\xc0\x0c" + struct.pack(">HHIH", 6, 1, soa_ttl, len(rdata)) + rdata
+    return hdr + query[12:qend] + rr
+
+class TestOptimizations(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import os
+        cls.cache_file = "/tmp/test_cache_opt.json"
+        if os.path.exists(cls.cache_file):
+            os.remove(cls.cache_file)
+        cls.doh = HTTPServer(("127.0.0.1", 0), DohHandler)
+        threading.Thread(target=cls.doh.serve_forever, daemon=True).start()
+        cfg = {
+            "port": 0, "panel_port": 0, "client_ips": ["127.0.0.1"],
+            "panel_password": "testpass",
+            "proxy_upstreams": ["badproxy:1", "goodproxy:2"],
+            "direct_upstreams": ["baddirect:1", "gooddirect:2"],
+            "foreign_doh_urls": ["http://127.0.0.1:1/dns-query",
+                                 f"http://127.0.0.1:{cls.doh.server_port}/dns-query"],
+            "socks5": "",
+            "cache_file": cls.cache_file,
+            "direct_list": ["polluted.example.com", "staydirect.example.com"],
+            "foreign_ip_ranges": ["1.2.3.0/24"],
+            "features": {"request_block": True, "ad_block": True, "block_aaaa": False,
+                         "type_block": False, "cache": True, "serve_stale": False,
+                         "listed_proxy_only": True},
+        }
+        cls.cfg_path = "/tmp/test_cfg_opt.json"
+        with open(cls.cfg_path, "w") as f:
+            json.dump(cfg, f)
+        cls.srv = localdns.Server(localdns.Config(cls.cfg_path))
+        cls.calls = []
+        def fake_fwd(packet, server, timeout):
+            cls.calls.append(server)
+            if server.startswith("bad"):
+                raise IOError("stub failure")
+            name, qt, qc, qend = localdns.parse_question(packet)
+            if name == "nx.example.com":
+                return build_nxdomain(packet)
+            if server.startswith("gooddirect"):
+                return build_answer(packet, socket.inet_aton("1.2.3.4"), 1)
+            return build_answer(packet, socket.inet_aton("198.18.0.7"), 1)
+        localdns.udp_forward = fake_fwd
+
+    def ancount(self, resp):
+        return struct.unpack(">H", resp[6:8])[0]
+
+    def test_proxy_failover(self):
+        before = len(self.calls)
+        resp = self.srv.resolve(build_query("failover.example.com", 1), "127.0.0.1")
+        self.assertIn(socket.inet_aton("198.18.0.7"), resp)
+        self.assertEqual(self.calls[before:before+2], ["badproxy:1", "goodproxy:2"])
+
+    def test_doh_failover(self):
+        hits = DohHandler.hits
+        resp = self.srv.resolve(build_query("rr5---sn-a.googlevideo.com", 28), "127.0.0.1")
+        # realip list empty here; listed client -> proxy. Use direct DoH call instead:
+        resp = self.srv.query_doh(build_query("dohfail.example.com", 28))
+        self.assertEqual(self.ancount(resp), 1)
+        self.assertEqual(DohHandler.hits, hits + 1)
+
+    def test_negative_cache_and_persistence(self):
+        before = self.calls.count("goodproxy:2")
+        resp = self.srv.resolve(build_query("nx.example.com", 1), "127.0.0.1")
+        self.assertEqual(struct.unpack(">H", resp[2:4])[0] & 0xF, 3)  # NXDOMAIN
+        mid = self.calls.count("goodproxy:2")
+        self.assertEqual(mid, before + 1)
+        resp = self.srv.resolve(build_query("nx.example.com", 1), "127.0.0.1")
+        self.assertEqual(self.calls.count("goodproxy:2"), mid)  # cached, no upstream
+        self.srv.save_cache()
+        srv2 = localdns.Server(localdns.Config(self.cfg_path))
+        resp = srv2.resolve(build_query("nx.example.com", 1), "127.0.0.1")
+        self.assertEqual(struct.unpack(">H", resp[2:4])[0] & 0xF, 3)
+        self.assertEqual(self.calls.count("goodproxy:2"), mid)  # loaded from disk
+
+    def test_polluted_direct_retries_doh(self):
+        hits = DohHandler.hits
+        resp = self.srv.resolve(build_query("polluted.example.com", 1), "127.0.0.1")
+        self.assertEqual(DohHandler.hits, hits + 1)  # direct answer 1.2.3.4 in foreign range -> DoH
+        self.assertIn(socket.inet_pton(socket.AF_INET6, "2404:6800:4005:1::1"), resp)
+        # unlisted client: unchanged direct answer
+        hits = DohHandler.hits
+        resp = self.srv.resolve(build_query("polluted.example.com", 1), "10.0.0.99")
+        self.assertIn(socket.inet_aton("1.2.3.4"), resp)
+        self.assertEqual(DohHandler.hits, hits)
+
+    def test_direct_cidr_stays_direct(self):
+        self.srv.cfg.raw["direct_ip_ranges"] = ["1.2.3.0/24"]
+        self.srv.cfg.save(); self.srv.reload()
+        try:
+            hits = DohHandler.hits
+            resp = self.srv.resolve(build_query("staydirect.example.com", 1), "127.0.0.1")
+            self.assertIn(socket.inet_aton("1.2.3.4"), resp)
+            self.assertEqual(DohHandler.hits, hits)  # direct range wins, no DoH retry
+        finally:
+            self.srv.cfg.raw["direct_ip_ranges"] = []
+            self.srv.cfg.save(); self.srv.reload()
+
+    def test_panel_login(self):
+        import http.client
+        from http.server import ThreadingHTTPServer
+        from urllib.parse import urlencode
+        localdns.PanelHandler.server_ref = self.srv
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), localdns.PanelHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        port = httpd.server_port
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/"); r = c.getresponse(); r.read()
+            self.assertEqual(r.status, 303)
+            self.assertEqual(r.getheader("Location"), "/login")
+            c.request("POST", "/login", urlencode({"password": "wrong"}),
+                      {"Content-Type": "application/x-www-form-urlencoded"})
+            r = c.getresponse(); r.read()
+            self.assertEqual(r.status, 401)
+            c.request("POST", "/login", urlencode({"password": "testpass"}),
+                      {"Content-Type": "application/x-www-form-urlencoded"})
+            r = c.getresponse(); r.read()
+            self.assertEqual(r.status, 303)
+            cookie = r.getheader("Set-Cookie")
+            self.assertIn("HttpOnly", cookie)
+            c.request("GET", "/", headers={"Cookie": cookie.split(";")[0]})
+            r = c.getresponse(); body = r.read().decode()
+            self.assertEqual(r.status, 200)
+            self.assertIn("状态总览", body)
+        finally:
+            httpd.shutdown()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -14,6 +14,12 @@ Python 标准库实现的 DNS 服务器，复刻 LocalDNS 的核心行为。无�
 - 查询日志页（内存环形缓冲 500 条）
 - TTL 缓存；上游失败回 SERVFAIL（开过期缓存时回旧应答）
 - 规则格式：`example.com`（域名+子域）、`full:`、`keyword:`、`regexp:`
+- 面板登录：配置 `panel_password` 非空时面板需要登录（Cookie 会话，HttpOnly；侧边栏可退出登录）；留空则不验证（兼容旧版）
+- 上游故障转移：`proxy_upstreams`、`direct_upstreams`、`foreign_doh_urls` 均为有序列表，超时/报错自动试下一个；连续失败 3 次的上游冷却 60 秒后半开重试。旧的单字符串 `proxy_upstream`/`foreign_doh_url` 仍兼容
+- 负缓存 + 缓存落盘：NXDOMAIN/NODATA 按 SOA TTL（无 SOA 时 60 秒，上限 3600）缓存；`cache_file` 配置后缓存定期/退出时落盘、启动时加载（过期条目丢弃）
+- IP 段过滤（直连IP段/国外IP段，配置键 `direct_ip_ranges`/`foreign_ip_ranges`，也认 `direct_cidrs`/`foreign_cidrs`）：
+  - 直连应答的 IP 全部落在国外IP段 → 视为污染：名单客户端改走国外 DoH 重试（DoH 也失败则回原应答）；非名单客户端不改
+  - 应答 IP 命中直连IP段 → 优先直连：代理/真实IP 应答命中时改走直连上游；直连应答命中时不再做污染重试。拦截名单仍最优先
 
 ## 运行
 
@@ -40,11 +46,10 @@ sudo systemctl enable --now localdns
 python3 test_localdns.py
 ```
 
-测试用本地桩上游，不访问外网。覆盖：AAAA-only/PCDN 交集、realip 走 DoH、名单分流、订阅解析与拦截、HTTPS 类型屏蔽开关、面板保存热重载、查询日志。
+测试用本地桩上游，不访问外网。覆盖：AAAA-only/PCDN 交集、realip 走 DoH、名单分流、订阅解析与拦截、HTTPS 类型屏蔽开关、面板保存热重载、查询日志、上游故障转移、负缓存与落盘、IP 段过滤、面板登录。
 
 ## 已知限制
 
-- 无 ECS、无负缓存；DoH 只支持 POST；SOCKS5 只支持无认证
-- 面板无登录认证，仅建议内网使用
-- 直连/国外 IP 段目前仅存储解析，未参与应答过滤
+- 无 ECS；DoH 只支持 POST；SOCKS5 只支持无认证
+- 面板登录为单密码 Cookie 会话（无多用户/限速），仍建议只在内网使用并设置密码
 - 每请求一线程，家用规模足够

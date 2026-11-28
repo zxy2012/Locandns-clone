@@ -10,7 +10,7 @@ Behavior:
 - Ad subscriptions: matched names return empty (separate from manual PCDN名单).
 - Panel edits hot-reload without restart.
 """
-import argparse, html, ipaddress, json, re, socket, ssl, struct, sys, threading, time
+import argparse, base64, html, ipaddress, json, os, re, secrets, socket, ssl, struct, sys, threading, time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
@@ -79,6 +79,56 @@ def build_answer_ip(query, qend, qtype, ip_str, ttl=60):
     rdata = socket.inet_pton(fam, ip_str)
     rr = b"\xc0\x0c" + struct.pack(">HHIH", qtype, 1, ttl, len(rdata)) + rdata
     return hdr + query[12:qend] + rr
+
+def _skip_name(resp, pos):
+    while True:
+        ln = resp[pos]
+        if ln & 0xC0 == 0xC0:
+            return pos + 2
+        if ln == 0:
+            return pos + 1
+        pos += ln + 1
+
+def parse_response(resp):
+    """Return dict(rcode, ancount, ips[list[ipaddress]], soa_ttl)."""
+    out = {"rcode": None, "ancount": 0, "ips": [], "soa_ttl": None}
+    try:
+        flags = struct.unpack(">H", resp[2:4])[0]
+        out["rcode"] = flags & 0xF
+        an, ns, ar = struct.unpack(">HHH", resp[6:12])
+        out["ancount"] = an
+        pos = parse_question(resp)[3]
+        for section, count in (("an", an), ("ns", ns), ("ar", ar)):
+            for _ in range(count):
+                pos = _skip_name(resp, pos)
+                rtype, rclass, ttl, rdlen = struct.unpack(">HHIH", resp[pos:pos+10])
+                rdata = resp[pos+10:pos+10+rdlen]
+                if section == "an" and rtype == QTYPE_A and rdlen == 4:
+                    out["ips"].append(ipaddress.ip_address(rdata))
+                elif section == "an" and rtype == QTYPE_AAAA and rdlen == 16:
+                    out["ips"].append(ipaddress.ip_address(rdata))
+                elif section == "ns" and rtype == 6 and rdlen >= 4:  # SOA
+                    minimum = struct.unpack(">I", rdata[-4:])[0]
+                    out["soa_ttl"] = min(ttl, minimum)
+                pos += 10 + rdlen
+    except Exception:
+        pass
+    return out
+
+def negative_ttl(resp):
+    """TTL to cache NXDOMAIN/NODATA, or None if not a negative answer."""
+    info = parse_response(resp)
+    if info["rcode"] == 3 or (info["rcode"] == 0 and info["ancount"] == 0):
+        ttl = info["soa_ttl"] if info["soa_ttl"] is not None else 60
+        return max(1, min(int(ttl), 3600))
+    return None
+
+def _as_list(v):
+    if v is None:
+        return []
+    if isinstance(v, list):
+        return [str(x) for x in v if str(x)]
+    return [str(v)] if str(v) else []
 
 def min_ttl(resp):
     try:
@@ -175,12 +225,17 @@ class Config:
         self.panel_listen = c.get("panel_listen", "0.0.0.0")
         self.panel_port = int(c.get("panel_port", 9099))
         self.client_ips = set(c.get("client_ips", []))
-        self.proxy_upstream = c.get("proxy_upstream", "")
-        self.direct_upstreams = c.get("direct_upstreams", [])
-        self.doh_url = c.get("foreign_doh_url", "")
+        self.panel_password = str(c.get("panel_password", "") or "")
+        # Ordered upstream lists with failover; legacy single-string keys still work.
+        self.proxy_upstreams = _as_list(c.get("proxy_upstreams", c.get("proxy_upstream", "")))
+        self.proxy_upstream = self.proxy_upstreams[0] if self.proxy_upstreams else ""
+        self.direct_upstreams = _as_list(c.get("direct_upstreams", []))
+        self.doh_urls = _as_list(c.get("foreign_doh_urls", c.get("foreign_doh_url", "")))
+        self.doh_url = self.doh_urls[0] if self.doh_urls else ""
         self.socks5 = c.get("socks5", "")
         self.timeout = float(c.get("upstream_timeout", 3))
         self.cache_max_ttl = int(c.get("cache_max_ttl", 600))
+        self.cache_file = str(c.get("cache_file", "") or "")
         # Lists (legacy keys map onto phase-2 names)
         self.lists = {}
         self.rules = {}
@@ -190,6 +245,10 @@ class Config:
                 lines = c.get("realip_rules", [])
             if key == "client_ips":
                 lines = c.get("client_ips", [])
+            if key == "direct_ip_ranges" and not lines:
+                lines = c.get("direct_cidrs", [])
+            if key == "foreign_ip_ranges" and not lines:
+                lines = c.get("foreign_cidrs", [])
             self.lists[key] = [str(x) for x in lines]
             if key not in ("client_ips", "direct_ip_ranges", "foreign_ip_ranges", "redirects"):
                 self.rules[key] = compile_rules(self.lists[key])
@@ -339,11 +398,91 @@ class Server:
         self.query_count = 0
         self.cache_hits = 0
         self.query_log = deque(maxlen=500)
+        self.sessions = set()
+        self.health = {}  # upstream key -> {"fails": int, "until": float}
+        self.health_lock = threading.Lock()
+        self._load_cache()
+
+    # ----- cache persistence -----
+    def _load_cache(self):
+        path = self.cfg.cache_file
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                entries = json.load(f)
+            now = time.time()
+            for e in entries:
+                if float(e["expiry"]) > now:
+                    key = (e["route"], e["name"], int(e["qtype"]), bool(e.get("listed", False)))
+                    self.cache[key] = (float(e["expiry"]), base64.b64decode(e["resp"]))
+        except Exception as ex:
+            print(f"[warn] cache load: {ex}", file=sys.stderr)
+
+    def save_cache(self):
+        path = self.cfg.cache_file
+        if not path:
+            return
+        try:
+            now = time.time()
+            with self.lock:
+                entries = [{"route": k[0], "name": k[1], "qtype": k[2], "listed": bool(k[3]) if len(k) > 3 else False, "expiry": v[0],
+                            "resp": base64.b64encode(v[1]).decode()}
+                           for k, v in self.cache.items() if v[0] > now]
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(entries, f)
+            os.replace(tmp, path)
+        except Exception as ex:
+            print(f"[warn] cache save: {ex}", file=sys.stderr)
 
     def reload(self):
         with self.lock:
             self.cfg = Config(self.cfg.path)
             self.cache.clear()
+        self._load_cache()
+
+    # ----- upstream failover with health tracking -----
+    def _try_upstreams(self, kind, candidates, fn):
+        """Try candidates in order; skip ones in cooldown (3+ consecutive fails -> 60s)."""
+        if not candidates:
+            raise IOError(f"no {kind} upstreams configured")
+        now = time.time()
+        ordered, cooling = [], []
+        with self.health_lock:
+            for c in candidates:
+                h = self.health.get((kind, c))
+                if h and h["until"] > now:
+                    cooling.append(c)
+                else:
+                    ordered.append(c)
+        last_err = None
+        for c in ordered + cooling:  # cooling ones last = half-open retry
+            try:
+                resp = fn(c)
+                with self.health_lock:
+                    self.health[(kind, c)] = {"fails": 0, "until": 0}
+                return resp
+            except Exception as e:
+                last_err = e
+                with self.health_lock:
+                    h = self.health.setdefault((kind, c), {"fails": 0, "until": 0})
+                    h["fails"] += 1
+                    if h["fails"] >= 3:
+                        h["until"] = time.time() + 60
+        raise IOError(f"all {kind} upstreams failed: {last_err}")
+
+    def query_proxy(self, packet):
+        return self._try_upstreams("proxy", self.cfg.proxy_upstreams,
+                                    lambda up: udp_forward(packet, up, self.cfg.timeout))
+
+    def query_direct(self, packet):
+        return self._try_upstreams("direct", self.cfg.direct_upstreams,
+                                    lambda up: udp_forward(packet, up, self.cfg.timeout))
+
+    def query_doh(self, packet):
+        return self._try_upstreams("doh", self.cfg.doh_urls,
+                                    lambda url: doh_query(packet, url, self.cfg.socks5, self.cfg.timeout))
 
     def log(self, client, qname, qtype, matched, decision):
         with self.stats_lock:
@@ -388,7 +527,7 @@ class Server:
             self.log(client_ip, qname, qtype, "类型屏蔽", "empty-HTTPS")
             return build_empty_response(packet, qend)
         no_cache = matched == "DDNS名单"
-        key = (route, qname, qtype)
+        key = (route, qname, qtype, client_ip in cfg.client_ips)
         stale = None
         if f["cache"] and not no_cache:
             with self.lock:
@@ -403,19 +542,32 @@ class Server:
                     stale = hit[1]
         try:
             if route == "realip":
-                resp = doh_query(packet, cfg.doh_url, cfg.socks5, cfg.timeout)
+                resp = self.query_doh(packet)
             elif route == "proxy":
-                resp = udp_forward(packet, cfg.proxy_upstream, cfg.timeout)
+                resp = self.query_proxy(packet)
             else:
-                resp = None
-                for up in cfg.direct_upstreams:
+                resp = self.query_direct(packet)
+            # IP-range filtering on A/AAAA answers.
+            if qtype in (QTYPE_A, QTYPE_AAAA) and (cfg.direct_nets or cfg.foreign_nets):
+                ips = parse_response(resp)["ips"]
+                in_direct = any(ip in net for ip in ips for net in cfg.direct_nets)
+                if route in ("proxy", "realip") and in_direct:
+                    # Answer IP is in 直连IP段: force direct regardless of lists.
                     try:
-                        resp = udp_forward(packet, up, cfg.timeout)
-                        break
+                        resp = self.query_direct(packet)
+                        route = "direct"
+                        matched = "直连IP段"
                     except Exception:
-                        continue
-                if resp is None:
-                    raise IOError("all direct upstreams failed")
+                        pass
+                elif route == "direct" and ips and not in_direct and cfg.foreign_nets and \
+                        all(any(ip in net for net in cfg.foreign_nets) for ip in ips):
+                    # Direct answer contains only 国外IP段 IPs: treat as polluted.
+                    if client_ip in cfg.client_ips:
+                        try:
+                            resp = self.query_doh(packet)
+                            matched = "国外IP段(污染重试)"
+                        except Exception:
+                            pass  # keep original direct answer on DoH failure
         except Exception as e:
             print(f"[warn] {qname} route={route}: {e}", file=sys.stderr)
             if f["serve_stale"] and stale is not None:
@@ -425,9 +577,12 @@ class Server:
             self.log(client_ip, qname, qtype, matched, "SERVFAIL")
             return build_empty_response(packet, qend, rcode=2)
         ttl = min_ttl(resp)
-        if f["cache"] and ttl and not no_cache:
+        neg = negative_ttl(resp) if not ttl else None
+        if f["cache"] and not no_cache and (ttl or neg):
+            store_ttl = min(ttl, cfg.cache_max_ttl) if ttl else neg
             with self.lock:
-                self.cache[key] = (time.time() + min(ttl, cfg.cache_max_ttl), resp)
+                self.cache[key] = (time.time() + store_ttl, resp)
+            self.save_cache()
         self.log(client_ip, qname, qtype, matched, route)
         return resp
 
@@ -575,7 +730,11 @@ button,.btn{background:linear-gradient(180deg,rgba(14,165,233,.35),rgba(8,145,17
 button:hover,.btn:hover{box-shadow:0 0 16px rgba(34,211,238,.45);transform:translateY(-1px);border-color:var(--cy)}
 button.ghost{background:transparent;border-color:var(--line);color:#b8cdea;padding:5px 12px;font-size:13px}
 button.danger{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.5);color:#fecdd3;padding:5px 12px;font-size:13px}
-input[type=text],input:not([type]){background:rgba(4,10,22,.7);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:7px 10px}
+input[type=text],input[type=password],input:not([type]){background:rgba(4,10,22,.7);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:7px 10px}
+.loginwrap{max-width:380px;margin:14vh auto;padding:0 16px}
+.loginwrap .card{text-align:center}
+.loginwrap input[type=password]{width:100%;margin:12px 0;padding:11px 14px;font-size:15px}
+.err{color:var(--rd);font-size:13px;margin-top:10px}
 input:focus,textarea:focus{outline:none;border-color:var(--cy);box-shadow:0 0 12px rgba(34,211,238,.35)}
 textarea{width:100%;height:340px;background:rgba(3,8,18,.85);color:#a5f3fc;border:1px solid var(--line);border-radius:12px;padding:14px;font-size:13px;line-height:1.6;resize:vertical}
 .hint{color:var(--mut);font-size:13px;line-height:1.7}
@@ -710,7 +869,8 @@ def page(title, body, active="", srv=None):
            f'<a class="item{" on" if active == "subs" else ""}" href="/subscriptions"><span>广告拦截订阅</span></a>'
            f'<a class=item href="/#features"><span>功能开关</span></a>'
            f'<a class="item{" on" if active == "logs" else ""}" href="/logs"><span>查询日志</span></a>'
-           f'<h3>名单</h3>{side_lists}</nav></aside>')
+           + ('<a class=item href="/logout"><span>退出登录</span></a>' if cfg is not None and cfg.panel_password else '')
+           + f'<h3>名单</h3>{side_lists}</nav></aside>')
     head = f'<div class=topbar><h1>{html.escape(title)}<span class=sub>LOCALDNS · DNS CONTROL</span></h1>{chips}</div>'
     return (f'<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">'
             f'<title>{html.escape(title)} · LocalDNS</title><style>{CSS}</style></head><body>'
@@ -726,14 +886,43 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-    def redirect(self, to):
+    def redirect(self, to, extra=None):
         self.send_response(303)
         self.send_header("Location", to)
+        for k, v in (extra or []):
+            self.send_header(k, v)
         self.end_headers()
+    def _token(self):
+        for part in (self.headers.get("Cookie", "") or "").split(";"):
+            part = part.strip()
+            if part.startswith("ld_session="):
+                return part[len("ld_session="):]
+        return ""
+    def _authed(self):
+        cfg = self.server_ref.cfg
+        if not cfg.panel_password:
+            return True
+        return self._token() in self.server_ref.sessions
+    def _login_page(self, err=""):
+        body = (f'<div class=loginwrap><div class=card><div class=logo style="justify-content:center;border:none">'
+                f'<div class=orb></div><div><b>LocalDNS</b><small>CONTROL PANEL</small></div></div>'
+                f'<form method=post action=/login><input type=password name=password placeholder="面板密码" autofocus>'
+                f'<button style="width:100%">登录</button></form>'
+                + (f'<div class=err>{html.escape(err)}</div>' if err else '') + '</div></div>')
+        return (f'<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">'
+                f'<title>登录 · LocalDNS</title><style>{CSS}</style></head><body>{body}</body></html>').encode("utf-8")
     def do_GET(self):
         srv = self.server_ref
         cfg = srv.cfg
         path = urlparse(self.path).path
+        if cfg.panel_password:
+            if path == "/login":
+                return self.redirect("/") if self._authed() else self.send_html(self._login_page())
+            if path == "/logout":
+                srv.sessions.discard(self._token())
+                return self.redirect("/login", [("Set-Cookie", "ld_session=; Path=/; Max-Age=0; HttpOnly")])
+            if not self._authed():
+                return self.redirect("/login")
         if path == "/":
             with srv.stats_lock:
                 qc, ch = srv.query_count, srv.cache_hits
@@ -815,6 +1004,14 @@ class PanelHandler(BaseHTTPRequestHandler):
         form = parse_qs(self.rfile.read(n).decode("utf-8"))
         def val(k, d=""):
             return form.get(k, [d])[0]
+        if path == "/login":
+            if cfg.panel_password and secrets.compare_digest(val("password"), cfg.panel_password):
+                tok = secrets.token_hex(16)
+                srv.sessions.add(tok)
+                return self.redirect("/", [("Set-Cookie", f"ld_session={tok}; Path=/; HttpOnly; SameSite=Lax")])
+            return self.send_html(self._login_page("密码错误"), 401)
+        if cfg.panel_password and not self._authed():
+            return self.redirect("/login")
         if path == "/features":
             feat = cfg.raw.setdefault("features", {})
             for k, _label in FEATURE_DEFS:
@@ -870,7 +1067,15 @@ def main():
     threading.Thread(target=srv.serve_tcp, daemon=True).start()
     threading.Thread(target=serve_panel, args=(srv,), daemon=True).start()
     threading.Thread(target=auto_update_loop, args=(srv,), daemon=True).start()
-    srv.serve_udp()
+    def cache_saver():
+        while True:
+            time.sleep(60)
+            srv.save_cache()
+    threading.Thread(target=cache_saver, daemon=True).start()
+    try:
+        srv.serve_udp()
+    finally:
+        srv.save_cache()
 
 if __name__ == "__main__":
     main()
