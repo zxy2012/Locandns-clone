@@ -2,7 +2,7 @@
 
 Python 标准库实现的 DNS 服务器，复刻 LocalDNS 的核心行为。无第三方依赖。
 
-![面板](docs/panel.png)
+![面板](docs/panel.svg)
 
 *面板首页：状态总览仪表、功能开关与名单概览（9099 端口）*
 
