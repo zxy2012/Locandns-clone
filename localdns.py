@@ -541,6 +541,16 @@ h1 .sub{display:block;font-size:11px;color:var(--mut);letter-spacing:4px;margin-
 .stat:hover{transform:translateY(-2px);border-color:var(--line2);box-shadow:0 0 18px rgba(34,211,238,.2)}
 .stat .v{font-family:Consolas,monospace;font-size:24px;color:var(--cy);text-shadow:0 0 12px rgba(34,211,238,.65)}
 .stat .k{font-size:12px;color:var(--mut);letter-spacing:2px;margin-top:4px}
+.gauges{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:16px 0}
+.gauge{background:linear-gradient(165deg,rgba(13,25,48,.72),rgba(6,12,26,.8));border:1px solid var(--line);border-radius:18px;padding:16px 10px 12px;text-align:center;transition:all .2s;box-shadow:inset 0 1px 0 rgba(165,243,252,.07),0 8px 28px rgba(0,0,0,.4)}
+.gauge:hover{transform:translateY(-3px);border-color:var(--cy);box-shadow:0 0 26px rgba(34,211,238,.28)}
+.gauge svg{width:100%;max-width:180px;height:auto;display:block;margin:0 auto}
+.gauge .gv{font-family:Consolas,"SF Mono",monospace;font-size:21px;color:#a5f3fc;text-shadow:0 0 12px rgba(34,211,238,.8)}
+.gauge .gk{font-size:12px;color:var(--mut);letter-spacing:3px;margin-top:2px}
+.gauge .gs{font-size:11px;color:#5b7296;font-family:Consolas,monospace;margin-top:3px}
+.needle{transition:transform 1s cubic-bezier(.34,1.4,.64,1);transform-origin:90px 92px}
+.arc{transition:stroke-dashoffset 1s ease}
+.tick{stroke:rgba(125,147,184,.5);stroke-width:1.4}
 .feat{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
 .sw{display:flex;justify-content:space-between;align-items:center;background:rgba(8,20,40,.5);border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:pointer;transition:all .18s;font-size:14px}
 .sw:hover{border-color:var(--line2)}
@@ -587,6 +597,47 @@ def _fmt_uptime(sec):
     h, sec = divmod(sec, 3600)
     m, s = divmod(sec, 60)
     return (f"{d}天 " if d else "") + f"{h:02d}:{m:02d}:{s:02d}"
+
+def _gauge_ratio(label, frac, value_text, sub=""):
+    frac = max(0.0, min(1.0, frac))
+    arc_len = 219.9
+    off = arc_len * (1 - frac)
+    ang = -90 + 180 * frac
+    ticks = "".join(
+        f'<line class=tick x1="{90 + 62 * _cos(a):.1f}" y1="{92 - 62 * _sin(a):.1f}" x2="{90 + 70 * _cos(a):.1f}" y2="{92 - 70 * _sin(a):.1f}"/>'
+        for a in (0, 30, 60, 90, 120, 150, 180))
+    return (f'<div class=gauge><svg viewBox="0 0 180 118">'
+            f'<path d="M20 92 A70 70 0 0 1 160 92" fill=none stroke="rgba(56,189,248,.15)" stroke-width=10 stroke-linecap=round/>'
+            f'<path class=arc d="M20 92 A70 70 0 0 1 160 92" fill=none stroke="#22d3ee" stroke-width=10 stroke-linecap=round stroke-dasharray="{arc_len}" stroke-dashoffset="{off:.1f}" style="filter:drop-shadow(0 0 6px rgba(34,211,238,.8))"/>'
+            f'{ticks}<g class=needle style="transform:rotate({ang:.1f}deg)"><line x1=90 y1=92 x2=90 y2=38 stroke="#a5f3fc" stroke-width=3 stroke-linecap=round style="filter:drop-shadow(0 0 4px rgba(165,243,252,.9))"/></g>'
+            f'<circle cx=90 cy=92 r=7 fill="#0e7490" stroke="#22d3ee" stroke-width=2/>'
+            f'<text x=90 y=114 text-anchor=middle class=gv fill="#a5f3fc">{html.escape(value_text)}</text></svg>'
+            f'<div class=gk>{label}</div><div class=gs>{html.escape(sub)}</div></div>')
+
+def _cos(deg):
+    import math
+    return math.cos(math.radians(deg))
+
+def _sin(deg):
+    import math
+    return math.sin(math.radians(deg))
+
+def _gauge_count(label, value, sub="", maxv=None):
+    import math
+    v = max(0, int(value))
+    if maxv is None:
+        maxv = 10 ** max(1, len(str(v))) if v else 10
+        if maxv <= v:
+            maxv *= 10
+    frac = math.log10(v + 1) / math.log10(maxv + 1) if maxv > 0 else 0
+    frac = max(0.0, min(1.0, frac))
+    circ = 263.9
+    off = circ * (1 - frac)
+    return (f'<div class=gauge><svg viewBox="0 0 120 120">'
+            f'<circle cx=60 cy=60 r=42 fill=none stroke="rgba(56,189,248,.15)" stroke-width=9/>'
+            f'<circle class=arc cx=60 cy=60 r=42 fill=none stroke="#22d3ee" stroke-width=9 stroke-linecap=round stroke-dasharray="{circ}" stroke-dashoffset="{off:.1f}" transform="rotate(-90 60 60)" style="filter:drop-shadow(0 0 6px rgba(34,211,238,.8))"/>'
+            f'<text x=60 y=67 text-anchor=middle class=gv fill="#a5f3fc">{v}</text></svg>'
+            f'<div class=gk>{label}</div><div class=gs>{html.escape(sub)}</div></div>')
 
 def page(title, body, active="", srv=None):
     cfg = srv.cfg if srv is not None else None
@@ -639,19 +690,29 @@ class PanelHandler(BaseHTTPRequestHandler):
             with srv.stats_lock:
                 qc, ch = srv.query_count, srv.cache_hits
             sub_rules = sum(len(s.get("rules", [])) for s in cfg.raw.get("subscriptions", []) if s.get("enabled", True))
+            logn = len(srv.query_log)
+            blocked = sum(1 for e in srv.query_log if e["decision"] == "blocked")
+            fails = sum(1 for e in srv.query_log if e["decision"] == "SERVFAIL")
+            hit_rate = (ch / qc) if qc else 0.0
+            block_rate = (blocked / logn) if logn else 0.0
+            ok_rate = (1 - fails / logn) if logn else 1.0
+            up = time.time() - srv.started_at
             stats = "".join([
-                f'<div class=stat><div class=v>{_fmt_uptime(time.time() - srv.started_at)}</div><div class=k>运行时间</div></div>',
-                f'<div class=stat><div class=v>{qc}</div><div class=k>查询总数</div></div>',
-                f'<div class=stat><div class=v>{ch}</div><div class=k>缓存命中</div></div>',
-                f'<div class=stat><div class=v>{sum(len(cfg.lists[k]) for k, _ in LIST_DEFS)}</div><div class=k>名单条目</div></div>',
-                f'<div class=stat><div class=v>{sub_rules}</div><div class=k>订阅规则</div></div>',
-                f'<div class=stat><div class=v>{len(cfg.lists["client_ips"])}</div><div class=k>名单客户端</div></div>',
+                _gauge_ratio("缓存命中率", hit_rate, f"{hit_rate * 100:.1f}%", f"命中 {ch} / 查询 {qc}"),
+                _gauge_ratio("拦截占比", block_rate, f"{block_rate * 100:.1f}%", f"拦截 {blocked} / 日志 {logn}"),
+                _gauge_ratio("上游成功率", ok_rate, f"{ok_rate * 100:.1f}%", f"失败 {fails} / 日志 {logn}"),
+                _gauge_count("查询总数", qc, "累计查询"),
+                _gauge_count("日志条数", logn, "上限 500", maxv=500),
+                _gauge_count("名单条目", sum(len(cfg.lists[k]) for k, _ in LIST_DEFS), "全部名单合计"),
+                _gauge_count("订阅规则", sub_rules, "启用中的订阅"),
+                _gauge_count("名单客户端", len(cfg.lists["client_ips"]), "走代理的客户端"),
+                _gauge_ratio("运行时间", (up % 86400) / 86400, _fmt_uptime(up), "按 24 小时满格"),
             ])
             rows = "".join(
                 f'<label class=sw><span>{label}</span><input type=checkbox name="{k}" {"checked" if cfg.features[k] else ""}><span class=tk></span></label>'
                 for k, label in FEATURE_DEFS)
             counts = "".join(f'<tr><td><a href="/lists/{k}">{label}</a></td><td class=num>{len(cfg.lists[k])}</td></tr>' for k, label in LIST_DEFS)
-            body = (f'<div class=grid>{stats}</div>'
+            body = (f'<div class=gauges>{stats}</div>'
                     f'<div class=card id=features><h2>功能开关</h2><form method=post action=/features><div class=feat>{rows}</div><p><button>保存开关</button></p></form></div>'
                     f'<div class=card><h2>名单概览</h2><div class=tw><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div></div>')
             return self.send_html(page("状态总览", body, "home", srv))
