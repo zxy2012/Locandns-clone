@@ -2,6 +2,7 @@
   "_panel_password_note": "设置 panel_password 后面板需要登录（Cookie 会话）；留空则不验证（兼容旧版）",
   "block_list": [],
   "cache_file": "cache.json",
+  "cache_max_entries": 10000,
   "cache_max_ttl": 600,
   "client_ips": [
     "10.10.10.111",
@@ -16,6 +17,8 @@
     "223.5.5.5:53",
     "119.29.29.29:53"
   ],
+  "doh_method": "POST",
+  "dot_ca_file": "",
   "ecs_subnet": "",
   "features": {
     "ad_block": true,
@@ -38,6 +41,7 @@
   "panel_listen": "0.0.0.0",
   "panel_password": "",
   "panel_port": 9099,
+  "panel_session_ttl_secs": 43200,
   "pcdn_ipv4_rules": [
     "regexp:^rr?\\d+---sn-.*\\.googlevideo\\.com$",
     "regexp:^rr?\\d+---sn-.*\\.c\\.youtube\\.com$"
@@ -60,8 +64,12 @@
   "realip_prefer_google": true,
   "redirects": [],
   "socks5": "10.10.10.9:7891",
+  "socks5_password": "",
+  "socks5_username": "",
   "stale_ttl": 3600,
   "subscriptions": [],
+  "tcp_timeout_secs": 10,
   "upstream_mode": "failover",
-  "upstream_timeout": 3
+  "upstream_timeout": 3,
+  "worker_threads": 64
 }

@@ -1,6 +1,6 @@
 use crate::config::{Config, FEATURE_DEFS, LIST_DEFS};
-use crate::server::{update_subscription, Server};
-use crate::util::{fmt_uptime, form_has, form_val, html_escape as esc, now_secs, parse_form, random_token};
+use crate::server::{update_subscription, Server, Session};
+use crate::util::{constant_time_eq, fmt_uptime, form_has, form_val, html_escape as esc, now_secs, parse_form, random_token};
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -114,7 +114,11 @@ fn uptime_chip(up: f64) -> String {
     )
 }
 
-fn page(title: &str, body: &str, active: &str, srv: &Server, cfg: &Config) -> String {
+fn csrf_input(csrf: &str) -> String {
+    format!("<input type=hidden name=csrf value=\"{}\">", esc(csrf))
+}
+
+fn page(title: &str, body: &str, active: &str, srv: &Server, cfg: &Config, csrf: &str) -> String {
     let side_lists: String = LIST_DEFS
         .iter()
         .map(|(k, label)| {
@@ -134,9 +138,12 @@ fn page(title: &str, body: &str, active: &str, srv: &Server, cfg: &Config) -> St
     );
     let on = |k: &str| if active == k { " on" } else { "" };
     let logout = if !cfg.panel_password.is_empty() {
-        "<a class=item href=\"/logout\"><span>退出登录</span></a>"
+        format!(
+            "<form method=post action=/logout>{}<button class=item style=\"width:100%;text-align:left;background:none;border:0;color:inherit;font:inherit;cursor:pointer\"><span>退出登录</span></button></form>",
+            csrf_input(csrf)
+        )
     } else {
-        ""
+        String::new()
     };
     let nav = format!(
         "<aside class=side><div class=logo><div class=orb></div><div><b>LocalDNS</b><small>CONTROL PANEL</small></div></div><nav><h3>控制台</h3><a class=\"item{}\" href=\"/\"><span>状态总览</span></a><a class=\"item{}\" href=\"/lists\"><span>名单管理</span></a><a class=\"item{}\" href=\"/subscriptions\"><span>广告拦截订阅</span></a><a class=item href=\"/#features\"><span>功能开关</span></a><a class=\"item{}\" href=\"/logs\"><span>查询日志</span></a>{logout}<h3>名单</h3>{side_lists}</nav></aside>",
@@ -171,40 +178,61 @@ struct Response {
     body: String,
     location: Option<String>,
     set_cookie: Option<String>,
+    content_type: &'static str,
 }
 
 impl Response {
     fn html(body: String, code: u16) -> Response {
-        Response { code, body, location: None, set_cookie: None }
+        Response { code, body, location: None, set_cookie: None, content_type: "text/html; charset=utf-8" }
+    }
+    fn json(body: String, code: u16) -> Response {
+        Response { code, body, location: None, set_cookie: None, content_type: "application/json" }
     }
     fn redirect(to: &str) -> Response {
-        Response { code: 303, body: String::new(), location: Some(to.to_string()), set_cookie: None }
+        Response { code: 303, body: String::new(), location: Some(to.to_string()), set_cookie: None, content_type: "text/html; charset=utf-8" }
     }
 }
 
-fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> Response {
+fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8], client_ip: &str) -> Response {
     let token = cookie
         .split(';')
         .map(|p| p.trim())
         .find_map(|p| p.strip_prefix("ld_session="))
         .unwrap_or("")
         .to_string();
-    let authed = {
+    // Resolve authentication and the CSRF token for this request. Sessions
+    // expire after panel_session_ttl_secs; expired ones are pruned here.
+    let (authed, csrf) = {
         let cfg = srv.cfg.read().unwrap();
-        cfg.panel_password.is_empty() || srv.sessions.lock().unwrap().contains(&token)
+        if cfg.panel_password.is_empty() {
+            (true, srv.panel_csrf_token.clone())
+        } else {
+            let mut sessions = srv.sessions.lock().unwrap();
+            let now = now_secs();
+            match sessions.get(&token) {
+                Some(s) if s.expires_at > now => (true, s.csrf.clone()),
+                Some(_) => {
+                    sessions.remove(&token);
+                    (false, String::new())
+                }
+                None => (false, String::new()),
+            }
+        }
     };
+
+    if method == "GET" && path == "/healthz" {
+        let uptime = (now_secs() - srv.started_at).max(0.0) as u64;
+        return Response::json(
+            json!({"status": "ok", "uptime_secs": uptime, "cache_entries": srv.cache_len()}).to_string(),
+            200,
+        );
+    }
 
     if method == "GET" {
         let cfg = srv.cfg.read().unwrap();
         if !cfg.panel_password.is_empty() {
             if path == "/login" {
                 return if authed { Response::redirect("/") } else { Response::html(login_page(""), 200) };
-            }
-            if path == "/logout" {
-                srv.sessions.lock().unwrap().remove(&token);
-                let mut r = Response::redirect("/login");
-                r.set_cookie = Some("ld_session=; Path=/; Max-Age=0; HttpOnly".to_string());
-                return r;
             }
             if !authed {
                 return Response::redirect("/login");
@@ -267,20 +295,45 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                     .map(|(k, label)| format!("<tr><td><a href=\"/lists/{k}\">{label}</a></td><td class=num>{}</td></tr>", cfg.lists[*k].len()))
                     .collect();
                 let mode_sel = |m: &str| if cfg.upstream_mode == m { " selected" } else { "" };
+                let doh_sel = |m: &str| if cfg.doh_method == m { " selected" } else { "" };
                 let opts = format!(
-                    "<div class=feat><label class=sw><span>上游策略</span><select name=upstream_mode><option value=failover{}>主备故障转移</option><option value=parallel{}>并发最快</option></select></label><label class=sw><span>乐观缓存</span><input type=checkbox name=optimistic_cache{}><span class=tk></span></label><label class=sw><span>realip 优先 Google</span><input type=checkbox name=realip_prefer_google{}><span class=tk></span></label><label class=sw><span>最小 TTL（秒）</span><input type=number name=min_ttl min=0 max=300 value={}></label><label class=sw><span>过期保留（秒）</span><input type=number name=stale_ttl min=0 value={}></label><label class=sw><span>ECS 子网</span><input type=text name=ecs_subnet value=\"{}\" placeholder=\"2409:8a30::/32\"></label></div>",
+                    "<div class=feat><label class=sw><span>上游策略</span><select name=upstream_mode><option value=failover{}>主备故障转移</option><option value=parallel{}>并发最快</option></select></label><label class=sw><span>DoH 方法</span><select name=doh_method><option value=POST{}>POST</option><option value=GET{}>GET</option></select></label><label class=sw><span>工作线程</span><input type=number name=worker_threads min=1 max=1024 value={}></label><label class=sw><span>乐观缓存</span><input type=checkbox name=optimistic_cache{}><span class=tk></span></label><label class=sw><span>realip 优先 Google</span><input type=checkbox name=realip_prefer_google{}><span class=tk></span></label><label class=sw><span>最小 TTL（秒）</span><input type=number name=min_ttl min=0 max=300 value={}></label><label class=sw><span>过期保留（秒）</span><input type=number name=stale_ttl min=0 value={}></label><label class=sw><span>ECS 子网</span><input type=text name=ecs_subnet value=\"{}\" placeholder=\"2409:8a30::/32\"></label></div>",
                     mode_sel("failover"),
                     mode_sel("parallel"),
+                    doh_sel("POST"),
+                    doh_sel("GET"),
+                    cfg.worker_threads,
                     if cfg.optimistic_cache { " checked" } else { "" },
                     if cfg.realip_prefer_google { " checked" } else { "" },
                     cfg.min_ttl,
                     cfg.stale_ttl,
                     esc(&cfg.ecs_subnet)
                 );
+                let upstream_rows: String = {
+                    let stats = srv.upstream_stats();
+                    if stats.is_empty() {
+                        "<tr><td colspan=5>暂无上游请求</td></tr>".to_string()
+                    } else {
+                        stats
+                            .iter()
+                            .map(|(kind, cand, s)| {
+                                format!(
+                                    "<tr><td>{}</td><td class=url>{}</td><td class=num>{}</td><td class=num>{}</td><td class=num>{:.0} ms</td></tr>",
+                                    esc(kind),
+                                    esc(cand),
+                                    s.successes,
+                                    s.failures,
+                                    s.ewma_latency_ms
+                                )
+                            })
+                            .collect()
+                    }
+                };
+                let csrf_field = csrf_input(&csrf);
                 let body = format!(
-                    "<div class=gauges>{stats}</div><div class=card id=features><h2>功能开关</h2><form method=post action=/features><div class=feat>{rows}</div>{opts}<p><button>保存开关</button></p></form></div><div class=card><h2>名单概览</h2><div class=tw><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div></div>"
+                    "<div class=gauges>{stats}</div><div class=card><h2>上游状态</h2><div class=tw><table><tr><th>类型</th><th>上游</th><th>成功</th><th>失败</th><th>平均延迟</th></tr>{upstream_rows}</table></div></div><div class=card id=features><h2>功能开关</h2><form method=post action=/features>{csrf_field}<div class=feat>{rows}</div>{opts}<p><button>保存开关</button></p></form></div><div class=card><h2>名单概览</h2><div class=tw><table><tr><th>名单</th><th>条数</th></tr>{counts}</table></div></div>"
                 );
-                Response::html(page("状态总览", &body, "home", srv, &cfg), 200)
+                Response::html(page("状态总览", &body, "home", srv, &cfg, &csrf), 200)
             }
             "/lists" => {
                 let cards: String = LIST_DEFS
@@ -292,15 +345,16 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                         )
                     })
                     .collect();
-                Response::html(page("名单管理", &format!("<div class=listgrid>{cards}</div>"), "lists", srv, &cfg), 200)
+                Response::html(page("名单管理", &format!("<div class=listgrid>{cards}</div>"), "lists", srv, &cfg, &csrf), 200)
             }
             "/subscriptions" => {
+                let csrf_field = csrf_input(&csrf);
                 let mut rows = String::new();
                 if let Some(subs) = cfg.raw["subscriptions"].as_array() {
                     for (i, sub) in subs.iter().enumerate() {
                         let en = sub["enabled"].as_bool().unwrap_or(true);
                         rows.push_str(&format!(
-                            "<tr><td><span class=\"pill {}\">{}</span></td><td>{}</td><td class=url>{}</td><td class=num>{}</td><td>{}</td><td class=num>{}</td><td class=acts><form method=post action=/subscriptions><input type=hidden name=idx value={i}><button class=ghost name=act value=update>更新</button><button class=ghost name=act value=toggle>启停</button><button class=danger name=act value=delete>删除</button></form></td></tr>",
+                            "<tr><td><span class=\"pill {}\">{}</span></td><td>{}</td><td class=url>{}</td><td class=num>{}</td><td>{}</td><td class=num>{}</td><td class=acts><form method=post action=/subscriptions>{csrf_field}<input type=hidden name=idx value={i}><button class=ghost name=act value=update>更新</button><button class=ghost name=act value=toggle>启停</button><button class=danger name=act value=delete>删除</button></form></td></tr>",
                             if en { "on" } else { "off" },
                             if en { "启用" } else { "停用" },
                             esc(sub["name"].as_str().unwrap_or("")),
@@ -312,9 +366,9 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                     }
                 }
                 let body = format!(
-                    "<div class=card><h2>添加订阅</h2><form method=post action=/subscriptions>名称 <input name=name> 地址 <input name=url size=60> <label><input type=checkbox name=auto_update> 自动更新</label> <button name=act value=add>添加订阅</button></form></div><div class=card><h2>订阅列表</h2><div class=tw><table><tr><th>启用</th><th>名称</th><th>订阅地址</th><th>规则数</th><th>自动更新</th><th>上次更新</th><th>操作</th></tr>{rows}</table></div></div>"
+                    "<div class=card><h2>添加订阅</h2><form method=post action=/subscriptions>{csrf_field}名称 <input name=name> 地址 <input name=url size=60> <label><input type=checkbox name=auto_update> 自动更新</label> <button name=act value=add>添加订阅</button></form></div><div class=card><h2>订阅列表</h2><div class=tw><table><tr><th>启用</th><th>名称</th><th>订阅地址</th><th>规则数</th><th>自动更新</th><th>上次更新</th><th>操作</th></tr>{rows}</table></div></div>"
                 );
-                Response::html(page("广告拦截规则", &body, "subs", srv, &cfg), 200)
+                Response::html(page("广告拦截规则", &body, "subs", srv, &cfg, &csrf), 200)
             }
             "/logs" => {
                 let pill = |d: &str| {
@@ -347,51 +401,108 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                     })
                     .collect();
                 let body = format!("<div class=card><div class=tw><table><tr><th>时间</th><th>客户端</th><th>域名</th><th>类型</th><th>命中名单</th><th>决定</th></tr>{rows}</table></div></div>");
-                Response::html(page("查询日志", &body, "logs", srv, &cfg), 200)
+                Response::html(page("查询日志", &body, "logs", srv, &cfg, &csrf), 200)
             }
             _ if path.starts_with("/lists/") => {
                 let key = path.trim_start_matches("/lists/");
                 let Some((_, label)) = LIST_DEFS.iter().find(|(k, _)| *k == key) else {
-                    return Response::html(page("404", "<div class=card>无此名单</div>", "", srv, &cfg), 404);
+                    return Response::html(page("404", "<div class=card>无此名单</div>", "", srv, &cfg, &csrf), 404);
                 };
                 let text = esc(&cfg.lists[key].join("\n"));
+                let csrf_field = csrf_input(&csrf);
                 let body = format!(
-                    "<div class=card><form method=post action=\"/lists/{key}\"><textarea name=rules>{text}</textarea><p class=hint>一行一条：域名 / full: / keyword: / regexp:；客户端名单填 IP；重定向填「域名 IP」。保存立即生效，无需重启。当前 <span class=num>{}</span> 条。</p><button>保存</button> <a class=\"btn ghost\" href=\"/lists\">返回名单管理</a></form></div>",
+                    "<div class=card><form method=post action=\"/lists/{key}\">{csrf_field}<textarea name=rules>{text}</textarea><p class=hint>一行一条：域名 / full: / keyword: / regexp:；客户端名单填 IP；重定向填「域名 IP」。保存立即生效，无需重启。当前 <span class=num>{}</span> 条。</p><button>保存</button> <a class=\"btn ghost\" href=\"/lists\">返回名单管理</a></form></div>",
                     cfg.lists[key].len()
                 );
-                Response::html(page(label, &body, key, srv, &cfg), 200)
+                Response::html(page(label, &body, key, srv, &cfg, &csrf), 200)
             }
-            _ => Response::html(page("404", "<div class=card>页面不存在</div>", "", srv, &cfg), 404),
+            _ => Response::html(page("404", "<div class=card>页面不存在</div>", "", srv, &cfg, &csrf), 404),
         }
     } else if method == "POST" {
         let form = parse_form(body);
         if path == "/login" {
             let cfg = srv.cfg.read().unwrap();
-            if !cfg.panel_password.is_empty() && form_val(&form, "password") == cfg.panel_password {
+            if cfg.panel_password.is_empty() {
+                return Response::html(login_page("密码错误"), 401);
+            }
+            let now = now_secs();
+            {
+                let mut attempts = srv.login_attempts.lock().unwrap();
+                attempts.retain(|_, a| a.locked_until > now || a.failures.back().map(|t| *t > now - 60.0).unwrap_or(false));
+                if let Some(attempt) = attempts.get(client_ip) {
+                    if attempt.locked_until > now {
+                        return Response::html(login_page("登录失败过多，请 10 分钟后再试"), 429);
+                    }
+                }
+            }
+            if constant_time_eq(form_val(&form, "password").as_bytes(), cfg.panel_password.as_bytes()) {
+                srv.login_attempts.lock().unwrap().remove(client_ip);
                 let tok = random_token();
-                srv.sessions.lock().unwrap().insert(tok.clone());
+                let ttl = cfg.panel_session_ttl_secs;
+                {
+                    let mut sessions = srv.sessions.lock().unwrap();
+                    sessions.retain(|_, s| s.expires_at > now);
+                    sessions.insert(
+                        tok.clone(),
+                        Session { expires_at: now + ttl as f64, csrf: random_token() },
+                    );
+                }
                 let mut r = Response::redirect("/");
-                r.set_cookie = Some(format!("ld_session={tok}; Path=/; HttpOnly; SameSite=Lax"));
+                r.set_cookie = Some(format!("ld_session={tok}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Strict"));
                 return r;
+            }
+            {
+                let mut attempts = srv.login_attempts.lock().unwrap();
+                let attempt = attempts.entry(client_ip.to_string()).or_default();
+                while attempt.failures.front().map(|t| *t <= now - 60.0).unwrap_or(false) {
+                    attempt.failures.pop_front();
+                }
+                attempt.failures.push_back(now);
+                if attempt.failures.len() >= 5 {
+                    attempt.locked_until = now + 600.0;
+                    attempt.failures.clear();
+                }
             }
             return Response::html(login_page("密码错误"), 401);
         }
         if !authed {
             return Response::redirect("/login");
         }
+        // All state-changing POSTs require the CSRF token embedded in forms.
+        if !constant_time_eq(form_val(&form, "csrf").as_bytes(), csrf.as_bytes()) {
+            return Response::html("<div class=card>CSRF token invalid</div>".to_string(), 403);
+        }
+        if path == "/logout" {
+            srv.sessions.lock().unwrap().remove(&token);
+            let mut r = Response::redirect("/login");
+            r.set_cookie = Some("ld_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict".to_string());
+            return r;
+        }
         if path == "/features" {
-            {
+            let saved = {
                 let mut cfg = srv.cfg.write().unwrap();
+                let mut candidate = cfg.raw.clone();
                 for (k, _) in FEATURE_DEFS {
-                    cfg.raw["features"][k] = json!(form_has(&form, k));
+                    candidate["features"][k] = json!(form_has(&form, k));
                 }
-                cfg.raw["upstream_mode"] = json!(if form_val(&form, "upstream_mode") == "parallel" { "parallel" } else { "failover" });
-                cfg.raw["optimistic_cache"] = json!(form_has(&form, "optimistic_cache"));
-                cfg.raw["realip_prefer_google"] = json!(form_has(&form, "realip_prefer_google"));
-                cfg.raw["min_ttl"] = json!(form_val(&form, "min_ttl").parse::<u64>().unwrap_or(60).min(300));
-                cfg.raw["stale_ttl"] = json!(form_val(&form, "stale_ttl").parse::<u64>().unwrap_or(3600));
-                cfg.raw["ecs_subnet"] = json!(form_val(&form, "ecs_subnet").trim());
-                let _ = cfg.save();
+                candidate["upstream_mode"] = json!(if form_val(&form, "upstream_mode") == "parallel" { "parallel" } else { "failover" });
+                candidate["doh_method"] = json!(if form_val(&form, "doh_method") == "GET" { "GET" } else { "POST" });
+                candidate["worker_threads"] = json!(form_val(&form, "worker_threads").parse::<u64>().unwrap_or(64).clamp(1, 1024));
+                candidate["optimistic_cache"] = json!(form_has(&form, "optimistic_cache"));
+                candidate["realip_prefer_google"] = json!(form_has(&form, "realip_prefer_google"));
+                candidate["min_ttl"] = json!(form_val(&form, "min_ttl").parse::<u64>().unwrap_or(60).min(300));
+                candidate["stale_ttl"] = json!(form_val(&form, "stale_ttl").parse::<u64>().unwrap_or(3600));
+                candidate["ecs_subnet"] = json!(form_val(&form, "ecs_subnet").trim());
+                match Config::from_value(cfg.path.clone(), candidate.clone()) {
+                    Ok(_) => {
+                        cfg.raw = candidate;
+                        cfg.save()
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = saved {
+                return Response::html(format!("<div class=card>{}</div>", esc(&e)), 400);
             }
             srv.reload();
             return Response::redirect("/");
@@ -404,10 +515,20 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                     .map(|l| l.trim().to_string())
                     .filter(|l| !l.is_empty())
                     .collect();
-                {
+                let saved = {
                     let mut cfg = srv.cfg.write().unwrap();
-                    cfg.raw[&key] = json!(lines);
-                    let _ = cfg.save();
+                    let mut candidate = cfg.raw.clone();
+                    candidate[&key] = json!(lines);
+                    match Config::from_value(cfg.path.clone(), candidate.clone()) {
+                        Ok(_) => {
+                            cfg.raw = candidate;
+                            cfg.save()
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Err(e) = saved {
+                    return Response::html(format!("<div class=card>{}</div>", esc(&e)), 400);
                 }
                 srv.reload();
             }
@@ -419,10 +540,11 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                 "add" => {
                     let idx = {
                         let mut cfg = srv.cfg.write().unwrap();
-                        if !cfg.raw["subscriptions"].is_array() {
-                            cfg.raw["subscriptions"] = json!([]);
+                        let mut candidate = cfg.raw.clone();
+                        if !candidate["subscriptions"].is_array() {
+                            candidate["subscriptions"] = json!([]);
                         }
-                        cfg.raw["subscriptions"].as_array_mut().unwrap().push(json!({
+                        candidate["subscriptions"].as_array_mut().unwrap().push(json!({
                             "name": form_val(&form, "name"),
                             "url": form_val(&form, "url"),
                             "enabled": true,
@@ -430,8 +552,18 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                             "last_update": "",
                             "rules": []
                         }));
-                        let _ = cfg.save();
-                        cfg.raw["subscriptions"].as_array().unwrap().len() - 1
+                        match Config::from_value(cfg.path.clone(), candidate.clone()) {
+                            Ok(_) => {
+                                cfg.raw = candidate;
+                                if let Err(e) = cfg.save() {
+                                    return Response::html(format!("<div class=card>{}</div>", esc(&e)), 400);
+                                }
+                                cfg.raw["subscriptions"].as_array().unwrap().len() - 1
+                            }
+                            Err(e) => {
+                                return Response::html(format!("<div class=card>{}</div>", esc(&e)), 400);
+                            }
+                        }
                     };
                     if let Err(e) = update_subscription(srv, idx) {
                         eprintln!("[warn] sub add fetch: {e}");
@@ -444,16 +576,19 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
                         let len = srv.cfg.read().unwrap().raw["subscriptions"].as_array().map(|a| a.len()).unwrap_or(0);
                         if i < len {
                             match act.as_str() {
-                                "delete" => {
+                                "delete" | "toggle" => {
                                     let mut cfg = srv.cfg.write().unwrap();
-                                    cfg.raw["subscriptions"].as_array_mut().unwrap().remove(i);
-                                    let _ = cfg.save();
-                                }
-                                "toggle" => {
-                                    let mut cfg = srv.cfg.write().unwrap();
-                                    let cur = cfg.raw["subscriptions"][i]["enabled"].as_bool().unwrap_or(true);
-                                    cfg.raw["subscriptions"][i]["enabled"] = json!(!cur);
-                                    let _ = cfg.save();
+                                    let mut candidate = cfg.raw.clone();
+                                    if act == "delete" {
+                                        candidate["subscriptions"].as_array_mut().unwrap().remove(i);
+                                    } else {
+                                        let cur = candidate["subscriptions"][i]["enabled"].as_bool().unwrap_or(true);
+                                        candidate["subscriptions"][i]["enabled"] = json!(!cur);
+                                    }
+                                    if Config::from_value(cfg.path.clone(), candidate.clone()).is_ok() {
+                                        cfg.raw = candidate;
+                                        let _ = cfg.save();
+                                    }
                                 }
                                 _ => {
                                     if let Err(e) = update_subscription(srv, i) {
@@ -470,13 +605,15 @@ fn handle(srv: &Server, method: &str, path: &str, cookie: &str, body: &[u8]) -> 
             return Response::redirect("/subscriptions");
         }
         let cfg = srv.cfg.read().unwrap();
-        Response::html(page("404", "<div class=card>页面不存在</div>", "", srv, &cfg), 404)
+        Response::html(page("404", "<div class=card>页面不存在</div>", "", srv, &cfg, &csrf), 404)
     } else {
         Response::html(String::new(), 405)
     }
 }
 
 fn handle_conn(srv: &Server, mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     // Read headers.
@@ -515,6 +652,10 @@ fn handle_conn(srv: &Server, mut stream: TcpStream) {
             }
         }
     }
+    if content_length > 5_000_000 {
+        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let mut body: Vec<u8> = buf[header_end..].to_vec();
     while body.len() < content_length {
         match stream.read(&mut chunk) {
@@ -525,19 +666,24 @@ fn handle_conn(srv: &Server, mut stream: TcpStream) {
     }
     body.truncate(content_length);
 
-    let resp = handle(srv, &method, &path, &cookie, &body);
+    let client_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let resp = handle(srv, &method, &path, &cookie, &body, &client_ip);
     let reason = match resp.code {
         200 => "OK",
         303 => "See Other",
+        400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         _ => "OK",
     };
     let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         resp.code,
         reason,
+        resp.content_type,
         resp.body.len()
     );
     if let Some(loc) = &resp.location {
@@ -560,7 +706,7 @@ pub fn serve_panel(srv: Arc<Server>) {
     println!("Panel http://{listen}:{port}");
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
-        let srv = srv.clone();
-        std::thread::spawn(move || handle_conn(&srv, stream));
+        let srv2 = srv.clone();
+        let _ = srv.spawn_worker(move || handle_conn(&srv2, stream));
     }
 }

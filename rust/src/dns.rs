@@ -280,3 +280,101 @@ pub fn ancount(resp: &[u8]) -> u16 {
     }
     u16::from_be_bytes([resp[6], resp[7]])
 }
+
+/// Find the EDNS OPT record, returning (UDP payload size, DNSSEC OK bit).
+pub fn edns_opt(packet: &[u8]) -> Option<(u16, bool)> {
+    let (_, _, _, qend) = parse_question(packet)?;
+    let an = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let ns = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+    let ar = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    let mut pos = qend;
+    for _ in 0..(an + ns + ar) {
+        pos = skip_name(packet, pos)?;
+        if pos + 10 > packet.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let class = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        let ttl = u32::from_be_bytes([packet[pos + 4], packet[pos + 5], packet[pos + 6], packet[pos + 7]]);
+        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
+        if rtype == 41 {
+            return Some((class, ttl & 0x8000 != 0));
+        }
+        pos += 10 + rdlen;
+    }
+    None
+}
+
+/// UDP response size the requester can accept: EDNS size when present,
+/// otherwise the classic 512 bytes. Clamped to [512, 4096] to avoid both
+/// tiny fragments and oversized datagrams.
+pub fn request_udp_limit(packet: &[u8]) -> usize {
+    edns_opt(packet).map(|(size, _)| size).unwrap_or(512).clamp(512, 4096) as usize
+}
+
+pub fn dnssec_ok(packet: &[u8]) -> bool {
+    edns_opt(packet).map(|(_, do_bit)| do_bit).unwrap_or(false)
+}
+
+pub fn checking_disabled(packet: &[u8]) -> bool {
+    packet.len() >= 4 && u16::from_be_bytes([packet[2], packet[3]]) & 0x0010 != 0
+}
+
+/// Truncate a UDP response to the requester's payload limit, setting TC so
+/// the client retries over TCP. The truncated form keeps header + question.
+pub fn truncate_udp_response(query: &[u8], resp: &[u8]) -> Vec<u8> {
+    let limit = request_udp_limit(query);
+    if resp.len() <= limit {
+        return resp.to_vec();
+    }
+    let Some((_, _, _, qend)) = parse_question(query) else {
+        return resp[..limit.min(resp.len())].to_vec();
+    };
+    let tid = u16::from_be_bytes([query[0], query[1]]);
+    let flags = if resp.len() >= 4 {
+        u16::from_be_bytes([resp[2], resp[3]])
+    } else {
+        u16::from_be_bytes([query[2], query[3]])
+    } | 0x0200; // TC
+    let mut out = Vec::with_capacity(12 + (qend - 12));
+    for v in [tid, flags, 1, 0, 0, 0] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(&query[12..qend]);
+    out
+}
+
+/// Age a cached response: decrement every record TTL by the elapsed seconds
+/// (OPT records excluded — their TTL field carries EDNS flags, not a TTL).
+pub fn age_response_ttls(resp: &[u8], elapsed_secs: f64) -> Vec<u8> {
+    let elapsed = elapsed_secs.max(0.0) as u32;
+    if elapsed == 0 || resp.len() < 12 {
+        return resp.to_vec();
+    }
+    let Some((_, _, _, qend)) = parse_question(resp) else { return resp.to_vec() };
+    let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let ns = u16::from_be_bytes([resp[8], resp[9]]) as usize;
+    let ar = u16::from_be_bytes([resp[10], resp[11]]) as usize;
+    let mut out = resp.to_vec();
+    let mut pos = qend;
+    for _ in 0..(an + ns + ar) {
+        let Some(name_end) = skip_name(resp, pos) else { return resp.to_vec() };
+        if name_end + 10 > resp.len() {
+            return resp.to_vec();
+        }
+        let rtype = u16::from_be_bytes([resp[name_end], resp[name_end + 1]]);
+        let rdlen = u16::from_be_bytes([resp[name_end + 8], resp[name_end + 9]]) as usize;
+        if rtype != 41 {
+            let ttl = u32::from_be_bytes([
+                resp[name_end + 4],
+                resp[name_end + 5],
+                resp[name_end + 6],
+                resp[name_end + 7],
+            ]);
+            let aged = ttl.saturating_sub(elapsed);
+            out[name_end + 4..name_end + 8].copy_from_slice(&aged.to_be_bytes());
+        }
+        pos = name_end + 10 + rdlen;
+    }
+    out
+}

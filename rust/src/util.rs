@@ -52,6 +52,23 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
+/// RFC 4648 base64url without padding, as required by RFC 8484 DoH GET.
+pub fn b64url_encode(data: &[u8]) -> String {
+    b64_encode(data).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string()
+}
+
+/// Constant-time byte comparison for panel credentials and tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u32;
+    let max = a.len().max(b.len());
+    for i in 0..max {
+        let av = a.get(i).copied().unwrap_or(0) as u32;
+        let bv = b.get(i).copied().unwrap_or(0) as u32;
+        diff |= av ^ bv;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut vals = Vec::new();
     for c in s.bytes() {
@@ -126,8 +143,13 @@ pub fn form_has(form: &[(String, String)], key: &str) -> bool {
     form.iter().any(|(k, _)| k == key)
 }
 
-/// Random hex token (session ids) from system time + address entropy.
+/// Random hex token (session ids / CSRF tokens). Prefers OS randomness.
 pub fn random_token() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok() {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
     let mut seed = (now_secs() * 1e9) as u64 ^ (std::process::id() as u64) << 32;
     let mut out = String::new();
     for _ in 0..16 {
