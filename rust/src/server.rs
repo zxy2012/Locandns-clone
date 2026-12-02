@@ -904,14 +904,17 @@ impl Server {
         qtype: u16,
         listed: bool,
     ) -> Result<(Vec<u8>, String, String), String> {
-        let (direct_nets, foreign_nets, prefer_google) = {
+        let (direct_nets, foreign_nets, prefer_google, fakeip) = {
             let cfg = self.cfg.read().unwrap();
-            (cfg.direct_nets.clone(), cfg.foreign_nets.clone(), cfg.realip_prefer_google)
+            (cfg.direct_nets.clone(), cfg.foreign_nets.clone(), cfg.realip_prefer_google, cfg.features.fakeip)
         };
         let mut route = route.to_string();
         let mut matched = matched.to_string();
         let mut resp = match route.as_str() {
             "realip" => self.query_doh_prefer(packet, prefer_google)?,
+            // FakeIP off (e.g. honk/dae gateways): proxy domains resolve to
+            // real IPs via foreign DoH instead of the core's FakeIP upstream.
+            "proxy" if !fakeip => self.query_doh_prefer(packet, prefer_google)?,
             "proxy" => self.query_proxy(packet)?,
             _ => self.query_direct(packet)?,
         };
@@ -1054,7 +1057,9 @@ impl Server {
             self.log(client_ip, &qname, qtype, &matched, "blocked");
             return Some(build_empty_response(packet, qend, 0));
         }
-        if f.type_block && (qtype == QTYPE_SVCB || qtype == QTYPE_HTTPS) && route == "proxy" {
+        // Type blocking only makes sense with FakeIP (HTTPS/SVCB would leak
+        // real endpoints past the core); with FakeIP off, forward them.
+        if f.fakeip && f.type_block && (qtype == QTYPE_SVCB || qtype == QTYPE_HTTPS) && route == "proxy" {
             self.log(client_ip, &qname, qtype, "类型屏蔽", "empty-HTTPS");
             return Some(build_empty_response(packet, qend, 0));
         }

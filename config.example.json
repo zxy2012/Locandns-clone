@@ -24,6 +24,7 @@
     "ad_block": true,
     "block_aaaa": false,
     "cache": true,
+    "fakeip": true,
     "listed_proxy_only": true,
     "request_block": true,
     "serve_stale": false,

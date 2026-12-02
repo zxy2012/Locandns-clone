@@ -27,6 +27,7 @@ pub const FEATURE_DEFS: &[(&str, &str)] = &[
     ("cache", "核心缓存"),
     ("serve_stale", "过期缓存"),
     ("listed_proxy_only", "仅名单客户端走代理"),
+    ("fakeip", "FakeIP"),
 ];
 
 #[derive(Clone, Copy)]
@@ -38,6 +39,7 @@ pub struct Features {
     pub cache: bool,
     pub serve_stale: bool,
     pub listed_proxy_only: bool,
+    pub fakeip: bool,
 }
 
 impl Features {
@@ -50,6 +52,7 @@ impl Features {
             "cache" => self.cache,
             "serve_stale" => self.serve_stale,
             "listed_proxy_only" => self.listed_proxy_only,
+            "fakeip" => self.fakeip,
             _ => false,
         }
     }
@@ -635,6 +638,7 @@ impl Config {
             cache: fget("cache", true),
             serve_stale: fget("serve_stale", false),
             listed_proxy_only: fget("listed_proxy_only", true),
+            fakeip: fget("fakeip", true),
         };
         let direct_nets = IpTrie::from_lines(&lists["direct_ip_ranges"]);
         let foreign_nets = IpTrie::from_lines(&lists["foreign_ip_ranges"]);
